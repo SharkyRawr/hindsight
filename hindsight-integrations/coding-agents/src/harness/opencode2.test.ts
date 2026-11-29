@@ -113,6 +113,7 @@ function fakeCore(overrides: Partial<Record<string, unknown>> = {}) {
     onPrompt: vi.fn(async () => {}),
     getInjection: vi.fn(() => "<hindsight_memories>remember</hindsight_memories>"),
     onSessionIdle: vi.fn(async () => {}),
+    onCompacted: vi.fn(),
     ...overrides,
   };
   return core as unknown as RuntimeCore & typeof core;
@@ -132,21 +133,25 @@ describe("opencode2 adapter", () => {
     expect(typeof fake.tools[0].input?.parse).toBe("function");
   });
 
-  it("registers the packaged companion skill in the host's registry", async () => {
+  it("registers both packaged companion skills in the host's registry", async () => {
     // opencode2 owns no skills DIRECTORY (core/skill-dirs.ts), so the installer has nowhere to drop
     // a copy: without this registration an opencode2-only user gets the tools and no skill (#4352).
     const fake = fakeContext();
     await wireOpencode2Runtime(fakeCore(), fake.ctx);
-    expect(fake.skills).toHaveLength(1);
-    expect(fake.skills[0].id).toBe("hindsight-coding-agent");
-    expect(fake.skills[0].name).toBe("hindsight-coding-agent");
-    expect(fake.skills[0].path).toMatch(/skill[\\/]SKILL\.md$/);
-    // opencode v2 requires an absolute `path`; a draft without one disables the plugin (#4732).
-    expect(isAbsolute(fake.skills[0].path)).toBe(true);
-    expect(fake.skills[0].description).toContain("Hindsight");
-    expect(fake.skills[0].content).toContain("Hindsight Coding-Agent Memory");
-    // Frontmatter is split out, not handed to the host as part of the body.
-    expect(fake.skills[0].content.startsWith("---")).toBe(false);
+    expect(fake.skills.map((s) => s.id)).toEqual([
+      "hindsight-coding-agent",
+      "hindsight-coding-agent-setup",
+    ]);
+    for (const skill of fake.skills) {
+      expect(skill.name).toBe(skill.id);
+      expect(skill.path).toMatch(new RegExp(`skill[\\\\/]${skill.id}[\\\\/]SKILL\\.md$`));
+      // opencode v2 requires an absolute `path`; a draft without one disables the plugin (#4732).
+      expect(isAbsolute(skill.path)).toBe(true);
+      expect(skill.description).toContain("Hindsight");
+      expect(skill.content).toContain("Hindsight Coding-Agent Memory");
+      // Frontmatter is split out, not handed to the host as part of the body.
+      expect(skill.content.startsWith("---")).toBe(false);
+    }
   });
 
   it("keeps the session wired when the host rejects the skill", async () => {
@@ -233,6 +238,20 @@ describe("opencode2 adapter", () => {
     expect(core.onSessionIdle.mock.calls).toEqual([["ses_run"], ["ses_tui"]]);
   });
 
+  it("resets its own sessions when a compaction ends, and no one else's (#6527)", async () => {
+    const fake = fakeContext();
+    const core = fakeCore();
+    await wireOpencode2Runtime(core, fake.ctx);
+    await fake.prompt()({ sessionID: "ses_mine", prompt: { text: "a" } });
+    await fake.emit(
+      { type: "session.compaction.started", data: { sessionID: "ses_mine" } },
+      { type: "session.compaction.ended", data: { sessionID: "ses_mine" } },
+      { type: "session.compaction.ended", data: { sessionID: "ses_other_project" } }
+    );
+    expect(core.onCompacted.mock.calls).toEqual([["ses_mine"]]);
+    expect(core.onSessionIdle).not.toHaveBeenCalled();
+  });
+
   it("never writes back a session another project's plugin instance owns", async () => {
     // Bank isolation, not tidiness. v2's background service hosts every open project at once and
     // `event.subscribe()` is GLOBAL — a plugin loaded for project A really does receive
@@ -266,5 +285,64 @@ describe("opencode2 adapter", () => {
     expect(fake.subscribeSignal?.aborted).toBe(false);
     cleanup();
     expect(fake.subscribeSignal?.aborted).toBe(true);
+  });
+});
+
+/**
+ * #6314 end to end: the real RuntimeCore behind the adapter, fed the transcript shape opencode2's
+ * `session.context` returns. After a compaction that route starts at the `compaction` record, so the
+ * session's transcript comes back far shorter than what was already written. Write-back used to stop
+ * there for the life of the plugin, silently, while recall kept working.
+ */
+describe("opencode2 write-back across a compaction (#6314)", () => {
+  it("keeps writing back every turn after the transcript shrinks", async () => {
+    const { RuntimeCore } = await import("../core/runtime");
+    const { resolveConfig } = await import("../core/config");
+    const sent: { mode: string; content: string }[] = [];
+    const client = {
+      bank: "bank-1",
+      supportsAppendRetain: async () => true,
+      listDocumentIds: async () => new Set(["git:seeded"]),
+      listPages: async () => ({ items: [] }),
+      reflect: async () => "",
+      retain: vi.fn(async (content: string, ...rest: unknown[]) => {
+        sent.push({ mode: (rest[4] as { updateMode?: string }).updateMode ?? "replace", content });
+      }),
+    };
+    const core = new RuntimeCore(client as never, "bank-1", resolveConfig({}), "opencode2");
+
+    const user = (text: string) => ({ type: "user", text });
+    const assistant = (text: string) => ({ type: "assistant", content: [{ type: "text", text }] });
+    const long = Array.from({ length: 12 }, (_, i) => (i % 2 ? assistant : user)(`old ${i}`));
+    let messages: unknown[] = long;
+
+    const fake = fakeContext();
+    (fake.ctx as unknown as { session: { context: unknown } }).session.context = async () =>
+      messages;
+    await wireOpencode2Runtime(core, fake.ctx);
+    await fake.prompt()({ sessionID: "ses_long", prompt: { text: "old 0" } });
+    const idle = async () => {
+      await fake.emit({ type: "session.idle", data: { sessionID: "ses_long" } });
+      await core.flush();
+    };
+
+    await idle();
+    expect(sent.map((s) => s.mode)).toEqual(["replace"]);
+
+    // The compaction: the summary record (which the reader drops) and a short tail.
+    messages = [
+      { type: "compaction", summary: "what happened before" },
+      user("old 10"),
+      assistant("old 11"),
+    ];
+    await idle();
+    await idle(); // a repeat idle on the same compacted transcript writes nothing
+    expect(sent.map((s) => s.mode)).toEqual(["replace", "replace"]);
+
+    messages = [...messages, user("after compaction"), assistant("still remembered")];
+    await idle();
+    expect(sent.map((s) => s.mode)).toEqual(["replace", "replace", "append"]);
+    expect(sent[2].content).toContain("after compaction");
+    expect(sent[2].content).toContain("still remembered");
   });
 });

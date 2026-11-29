@@ -175,11 +175,28 @@ const RETAIN_RETRY_ATTEMPTS = 2;
 
 /** What a retry must still leave room for: `req` aborts a request at 15s. Waiting past the point
  *  where the retry itself could not finish buys nothing. */
-const REQUEST_BUDGET_MS = 15_000;
+export const REQUEST_BUDGET_MS = 15_000;
+
+/** Wait before retrying a failure that is not a rate limit, which carries no Retry-After. Long
+ *  enough for a local daemon that is restarting to start listening again. */
+const TRANSIENT_RETRY_MS = 2000;
+
+/** A "not now" failure worth retrying: the server was down (refused, reset), too slow (our 15s
+ *  abort) or broken for the moment (5xx). A 4xx is the request's own fault and will not change. */
+function isTransientError(e: unknown): boolean {
+  if (!(e instanceof Error)) return false;
+  if (e.name === "TimeoutError" || e.name === "AbortError") return true;
+  // fetch() reports a network failure as `TypeError: fetch failed`, the reason in `cause.code`.
+  const code = (e.cause as { code?: string } | undefined)?.code ?? "";
+  if (/^(ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|UND_ERR_)/.test(code)) return true;
+  // HindsightClient.req throws `<METHOD> <url> -> <status> <body>` for a non-OK answer.
+  return / -> 5\d\d /.test(e.message);
+}
 
 /**
- * Submit a write-back, retrying while the API is rate-limiting us AND our write is still the
- * newest one for this session.
+ * Submit a write-back, retrying while the API is rate-limiting us or is briefly unreachable (see
+ * isTransientError) AND our write is still the newest one for this session. Retrying only a rate
+ * limit left a daemon restart or one slow answer to lose the session's last turns (#6097).
  *
  * Retrying is safe rather than duplicative because the payload carries a deterministic
  * `operation_id`: an identical resubmission is collapsed into the original operation server-side.
@@ -200,11 +217,12 @@ async function submitWithRetry(
       return await send();
     } catch (e) {
       const limited = e instanceof RateLimitedError;
-      if (!limited || attempt >= RETAIN_RETRY_ATTEMPTS || !isStillNewest()) throw e;
+      if (!(limited || isTransientError(e))) throw e;
+      if (attempt >= RETAIN_RETRY_ATTEMPTS || !isStillNewest()) throw e;
       // Either honour Retry-After in full or do not retry at all: waiting less than the server
       // asked would just earn another 429. Whether it fits is the CALLER's clock, not a constant —
       // a hook process is killed by its host at a known deadline, a long-lived runtime is not.
-      const wait = e.retryAfterMs || 1000;
+      const wait = limited ? e.retryAfterMs || 1000 : TRANSIENT_RETRY_MS * (attempt + 1);
       if (Date.now() + wait + REQUEST_BUDGET_MS > retryUntil) throw e;
       await sleep(wait);
     }
@@ -374,8 +392,10 @@ async function writeSession(
   const outbox = plan.mode === "replace" || moved ? [] : (cursor?.pending ?? []);
   if (plan.mode === "skip" && !outbox.length) return;
 
-  /** Identity of ONE payload: a resubmission of the same bytes is collapsed server-side into the
-   *  original operation instead of extracting (or appending) twice. */
+  /** Identity of ONE write: a resubmission of the same bytes is collapsed server-side into the
+   *  original operation instead of extracting (or appending) twice. Callers put the previous
+   *  write's id (`lastOp`) in `content` too, so the same bytes later in the history are a new write
+   *  rather than one the server skips as already done (#6988). */
   const opId = (mode: string, content: string) =>
     uuidV5(`${client.bank}\n${refId}\n${mode}\n${content}`);
   const submit = (content: string, operationId: string, append: boolean) =>
@@ -419,11 +439,18 @@ async function writeSession(
     ...(paths ? { paths } : {}),
     ...(segments ? { segments } : {}),
     ...(appendSupported ? { appendSupported: true } : {}),
+    // Kept so a write-back replayed from ANOTHER session (retain-hook's replayOrphanedSessions)
+    // stamps the document as this one did, instead of a replace that drops its configured tags.
+    ...(stamp ? { stamp } : {}),
   };
+  // The last write this session's document moved to, claimed or confirmed. Every new operation id
+  // is derived from it, so an id names the whole chain of writes before it rather than only the
+  // position just before (#6988): A → B → A → B gives the second B a fresh id.
+  let lastOp = cursor?.lastOp;
   /** `next` plus the ops to check on the next write-back, with `id` newly accepted. */
   const accepted = (id?: string) => {
     if (id) ops = [...ops, id].slice(-MAX_CURSOR_OPS);
-    return ops.length ? { ...next, ops } : next;
+    return { ...next, ...(ops.length ? { ops } : {}), ...(lastOp ? { lastOp } : {}) };
   };
   // Still ours to retry only while the cursor holds the claim we write below.
   const stillOurs = () => {
@@ -441,12 +468,29 @@ async function writeSession(
     // Nothing to buffer: replace is idempotent by construction, so a later one re-establishes the
     // same truth from the same transcript. Claim the position unconfirmed so an outcome we never
     // learn resolves to another replace rather than an append onto an unknown state.
-    // The id also names what the document held before, from the cursor: content alone repeats
-    // when a session returns to an earlier branch (A → B → A), and the server acknowledges a
-    // completed id without applying it, leaving B stored (#5845). A retry still has the same base.
-    const base = cursor ? `${cursor.turns}\n${cursor.fingerprint}` : "";
-    cursors?.write(sessionId, { ...next, dirty: true });
+    // The id also names what came before it: content alone repeats when a session returns to an
+    // earlier branch (A → B → A), and the server acknowledges a completed id without applying it,
+    // leaving B stored (#5845). Naming only the position just before (turn count + fingerprint)
+    // still repeated one step later — A → B → A → B gave the second B the first B's id (#6988) —
+    // so the base is the previous write's id, which itself names everything before it. A cursor
+    // written before `lastOp` existed falls back to the position.
+    // The claim below moves the cursor to the NEW position, so a retry reading it back would derive
+    // a different base and so a different id: a replace the server did take, whose response was
+    // lost, would then be extracted a second time (#6559). The base goes out with the claim, and is
+    // reused ONLY to re-send the same transcript that claim was for — same bytes, same operation. A
+    // transcript that changed since is a new replace, based on the claimed position: reusing the
+    // old base there would make A → B → A (both unconfirmed) repeat A's first id, and the server
+    // would dedupe it and keep B (#5845).
+    const base =
+      cursor?.dirty &&
+      cursor.replaceBase !== undefined &&
+      cursor.turns === next.turns &&
+      cursor.fingerprint === next.fingerprint
+        ? cursor.replaceBase
+        : (cursor?.lastOp ?? (cursor ? `${cursor.turns}\n${cursor.fingerprint}` : ""));
     const operationId = opId("replace", `${base}\n${content}`);
+    lastOp = operationId;
+    cursors?.write(sessionId, { ...next, dirty: true, replaceBase: base, lastOp });
     await submitWithRetry(() => submit(content, operationId, false), stillOurs, retryUntil);
     ops = []; // the replace re-sends every turn, so nothing older can still lose any
     cursors?.write(sessionId, accepted(operationId));
@@ -459,7 +503,11 @@ async function writeSession(
       .slice(plan.fromTurn)
       .map((t) => JSON.stringify(t))
       .join("\n");
-    queue.push({ content, operationId: opId("append", content), at: Date.now() });
+    // Chained like a replace: the same bytes appended again after a rewind are a new operation.
+    const prev = queue.at(-1)?.operationId ?? lastOp;
+    const operationId = opId("append", prev ? `${prev}\n${content}` : content);
+    lastOp = operationId;
+    queue.push({ content, operationId, at: Date.now() });
   }
 
   // Claim the position BEFORE the request, WITH the bytes: a rejected retain — or a process the

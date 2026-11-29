@@ -1180,7 +1180,11 @@
     "nextRefreshPaused": "更新失敗により一時停止中",
     "nextRefreshRetrying": "再試行中、次は{time}",
     "nextRefreshRunning": "更新中",
-    "hidePages": "ページを非表示"
+    "hidePages": "ページを非表示",
+    "nextRefreshQueued": "待機中、{time}に開始",
+    "nextRefreshQueuedSoon": "待機中、まもなく開始",
+    "nextRefreshRetryingSoon": "まもなく再試行",
+    "nextRefreshRetryingNow": "再試行中"
   },
   "cronPreview": {
     "invalid": "無効な cron 式",
@@ -2239,7 +2243,8 @@
       },
       "stats": {
         "fetch": "統計の取得に失敗しました",
-        "memoriesTimeseries": "メモリ時系列の取得に失敗しました"
+        "memoriesTimeseries": "メモリ時系列の取得に失敗しました",
+        "summary": "統計の概要を取得できませんでした"
       },
       "version": {
         "fetch": "バージョンの取得に失敗しました"
@@ -2399,7 +2404,11 @@
     "paused": "一時停止",
     "pausedTitle": "前回の更新が失敗したため、このモデルは自動更新されません。更新すると再開します",
     "retrying": "再試行中",
-    "retryingTitle": "前回の試行は失敗し、次の試行が待機中です。これも失敗した場合にのみ自動更新が停止します"
+    "retryingTitle": "前回の試行は失敗し、次の試行が待機中です。これも失敗した場合にのみ自動更新が停止します",
+    "queued": "待機中",
+    "queuedTitle": "更新は待機中で、「次回の更新」に表示された時刻に実行されます。失敗はしていません",
+    "refreshing": "更新中",
+    "refreshingTitle": "現在更新を実行中です"
   },
   "documentHistory": {
     "explainer": "各変更がこのドキュメントのファクトと観察に与えた影響です。観察はバージョン管理されず再構築されます。変更で削除された観察は、ここにあるIDだけが痕跡です。バンクのオペレーションから再構築するため、同期の保持や自動統合オフ時の変更は表示されません。行を展開するとIDが表示され、IDにカーソルを合わせると他の行で探せます。",
@@ -2810,5 +2819,77 @@
     "filesMode": "ファイル",
     "constellationMode": "コンステレーション",
     "sourcesLegend": "ソース"
+  },
+  "wrapped": {
+    "brand": "Hindsight Wrapped",
+    "bannerTitle": "記憶でふり返る {period}",
+    "dialogLabel": "Hindsight Wrapped",
+    "close": "閉じる",
+    "previous": "前へ",
+    "next": "次へ",
+    "loading": "{period} を巻き戻し中…",
+    "error": "この期間を読み込めませんでした。",
+    "emptyTitle": "{period} の記憶はありません",
+    "emptyBody": "バンクに記憶がたまったら、また来てください。",
+    "introKicker": "Hindsight Wrapped",
+    "introBody": "あなたのバンクが覚えていたこと。",
+    "memoriesLead": "あなたのバンクが作った",
+    "memoriesTitle": "件の記憶",
+    "memoriesBody": "{documents} 件のドキュメントから、{facts} 件の事実と {observations} 件の観察。",
+    "memoriesBodyNoDocuments": "{facts} 件の事実と {observations} 件の観察。",
+    "rhythmTitle": "あなたのリズム",
+    "activeDays": "アクティブな日",
+    "longestStreak": "日連続",
+    "busiestDay": "いちばん忙しかった日：{day}（{count, number} 件の記憶）",
+    "namesTitle": "よく出てきた名前",
+    "personaLead": "記憶があふれていたとき、あなたは",
+    "persona": {
+      "nightOwl": {
+        "title": "夜型",
+        "body": "記憶の多くは {hour}:00 ごろに。いいアイデアは夜にやってくる。"
+      },
+      "earlyBird": {
+        "title": "朝型",
+        "body": "記憶の多くは {hour}:00 ごろ、世界が目覚める前に。"
+      },
+      "nineToFive": {
+        "title": "午前集中型",
+        "body": "記憶の多くは {hour}:00 ごろ。昼前にじっくり集中。"
+      },
+      "afternoon": {
+        "title": "午後の職人",
+        "body": "記憶の多くは {hour}:00 ごろ。昼食後に本領発揮。"
+      },
+      "evening": {
+        "title": "夕方の思索家",
+        "body": "記憶の多くは {hour}:00 ごろ、一日が落ち着くころに。"
+      }
+    },
+    "agentLead": "いちばんのコーディングエージェント",
+    "agentBody": "一緒に作った記憶は{count}件。",
+    "beliefLead": "あなたの記憶が最も確信していること",
+    "beliefBody": "{count} 件の事実に裏付けられています。",
+    "firstLead": "すべての始まり",
+    "documents": "ドキュメント",
+    "agentShort": "トップエージェント",
+    "shareTitle": "投稿用カードの完成",
+    "download": "ダウンロード",
+    "postOnX": "Xに投稿",
+    "postOnLinkedIn": "LinkedInに投稿",
+    "shareMore": "その他…",
+    "postHintCopied": "カードをコピーしました。投稿で {keys} を押して追加してください。",
+    "postHintCopiedTouch": "カードをコピーしました。投稿を長押しして「ペースト」を選んでください。",
+    "postHintDownloaded": "カードをダウンロードしました。投稿に添付してください。",
+    "postHintBlocked": "ブラウザが新しいタブをブロックしました。このページのポップアップを許可して、もう一度お試しください。",
+    "postText": "Hindsightで振り返る私の{year}年：{count, number} 件の記憶",
+    "pill": "Wrapped {year}",
+    "cardTagline": "記憶でふり返る一年",
+    "observations": "観察",
+    "peakAt": "ピーク {hour}:00",
+    "busiestOn": "件の記憶（{date}）",
+    "introBanks": "{count}個のバンクから",
+    "banksLead": "あなたの記憶があった場所",
+    "banksTitle": "個のバンク",
+    "memoriesCount": "{count}件の記憶"
   }
 }

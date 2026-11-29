@@ -67,9 +67,12 @@ const CREDIT_REMINDER =
   "Crediting is mandatory, not a judgement call: if anything these results contribute reaches your " +
   "reply — quoted, paraphrased, or merely confirming what you were going to say — open that part " +
   'with "> 🧠 **From Hindsight memory (<page>)** — <the specific facts you drew on>". Rewriting a ' +
-  "snippet in your own words does not make it yours. If none of them bear on the turn, ignore them " +
+  "snippet in your own words does not make it yours. The one exception: a page whose snippet is " +
+  '"No content yet." has nothing in it to credit. If none of them bear on the turn, ignore them ' +
   "silently — an unhelpful search needs no mention. These are past records: check a claim that " +
   "something was fixed or works against the code before relying on it.";
+
+const WRITE_TOOL_NAMES = new Set(["hindsight_capture_initiative", "hindsight_ingest_document"]);
 
 export interface ToolSpec {
   name: string;
@@ -125,13 +128,15 @@ export function buildPageTools(
     reflectTimeoutMs?: number;
     /** Reflect budget for `hindsight_reflect` (cfg.reflectBudget, default "high"). */
     reflectBudget?: "low" | "mid" | "high";
-    /** cfg.toolGuideExtra, added after the crediting note so it lands with the results too. */
+    /** cfg.toolGuideExtra, added after the crediting note in the search tool's description. */
     toolGuideExtra?: string;
+    /** cfg.writeTools: false leaves out the two tools that write to the bank (#6487). */
+    writeTools?: boolean;
   } = {}
 ): ToolSpec[] {
   const extra = opts.toolGuideExtra?.trim();
   const crediting = extra ? `${CREDIT_REMINDER} ${extra}` : CREDIT_REMINDER;
-  return [
+  const tools: ToolSpec[] = [
     {
       name: "hindsight_sync_status",
       description:
@@ -204,7 +209,7 @@ export function buildPageTools(
     {
       name: "hindsight_search_pages",
       description:
-        "Search this repository's Hindsight pages for content relevant to a query — " +
+        "Search this project's Hindsight pages for content relevant to a query — " +
         "hybrid full-text + semantic search, server-side. Call this when the user's question may " +
         "be answered by the project's accumulated knowledge (architecture, conventions, decisions, " +
         "initiatives) rather than by reading code. Returns ranked pages, each with its opening " +
@@ -239,7 +244,9 @@ export function buildPageTools(
               ...(h.source_query ? { description: h.source_query } : {}),
               snippet: h.snippet,
             })),
-            crediting,
+            // The reminder only: toolGuideExtra already rides the tool description, and repeating
+            // it in every result was most of the result's size (#6597).
+            crediting: CREDIT_REMINDER,
           });
         } catch (e) {
           return err(e);
@@ -249,7 +256,7 @@ export function buildPageTools(
     {
       name: "hindsight_list_pages",
       description:
-        "List this repository's Hindsight pages — curated, continuously-updated " +
+        "List this project's Hindsight pages — curated, continuously-updated " +
         "summaries of the project's durable knowledge (architecture, components, conventions, key " +
         "decisions, and in-flight initiatives). Returns each page's id, title, and a one-line " +
         "description of what it covers. Call this at the start of any non-trivial task, and again " +
@@ -275,7 +282,7 @@ export function buildPageTools(
     {
       name: "hindsight_reflect",
       description:
-        "Deep memory reasoning: an agentic synthesis over this repository's FULL memory (git " +
+        "Deep memory reasoning: an agentic synthesis over this project's FULL memory (git " +
         "decisions, past sessions, ingested knowledge) that answers WHY questions — the past " +
         "decision and exact rule/values that explain a behavior, bug, or convention. Slower than " +
         "hindsight_search_pages (several seconds): reach for it when pages are too " +
@@ -298,33 +305,37 @@ export function buildPageTools(
         "WHEN TO CALL:\n" +
         "- Starting one: right after the user approves a plan or finishes brainstorming a new feature/" +
         "capability and you are about to start implementing — BEFORE you write any code. Leave " +
-        "relates_to_page_id empty.\n" +
+        "page_id empty.\n" +
         "- Plan changed: call it AGAIN — mid-implementation is fine and expected — whenever the goal, " +
         "scope, or rationale of an initiative you already captured materially changes (an approach is " +
-        "dropped, scope grows or shrinks, the why is rewritten). Pass relates_to_page_id = that " +
-        "initiative's page id so the change lands on the existing page. Never mint a second page for the " +
-        "same initiative.\n\n" +
+        "dropped, scope grows or shrinks, the why is rewritten). Pass page_id = that initiative's " +
+        "page id so the change lands on the existing page. Never mint a second page for the same " +
+        "initiative.\n\n" +
         "WHEN TO SKIP: bug fixes, small tweaks, refactors, chores, and trivial course-corrections that " +
         "leave the goal intact are not initiatives — skip them.\n\n" +
         "- title: short, specific name (e.g. 'Newsletter refinement chat'). On a recapture, reuse the " +
-        "initiative's existing title.\n" +
+        "initiative's existing title: a capture without page_id whose title matches an existing " +
+        "initiative page is recorded as an update to that page.\n" +
         "- summary: 2-3 sentences on what you're building and why — the CURRENT intent, not the " +
         "originally approved plan (on a recapture, say what changed and why).\n" +
-        "- relates_to_page_id: leave empty for a new initiative. Set it to an existing initiative's page " +
-        "id — from hindsight_list_pages, or the id this tool returned earlier — to record a " +
-        "plan change or an enhancement to it.\n\n" +
-        "Returns the page id. The page is generated for you — you never format one yourself.",
+        "- page_id: leave empty for a new initiative. Set it to an existing initiative's page id — " +
+        "from hindsight_list_pages, or the id this tool returned earlier — to record a plan " +
+        "change or an enhancement to it.\n\n" +
+        'Returns the page id and action: "created" (a new page) or "updated" (an existing one). ' +
+        "The page is generated for you — you never format one yourself.",
       inputSchema: {
         title: z.string(),
         summary: z.string(),
-        relates_to_page_id: z.string().optional(),
+        page_id: z.string().optional(),
+        // The old name, still sent by agents that learned it. Remove in 2.x.
+        relates_to_page_id: z.string().optional().describe("Deprecated: use page_id."),
       },
       annotations: NON_DESTRUCTIVE_WRITE_ANNOTATIONS,
-      handler: guarded(async ({ title, summary, relates_to_page_id }) =>
+      handler: guarded(async ({ title, summary, page_id, relates_to_page_id }) =>
         client.captureInitiative({
           title,
           summary,
-          relatesToPageId: relates_to_page_id,
+          pageId: page_id ?? relates_to_page_id,
           ...(opts.stampFor ? { stamp: opts.stampFor() } : {}),
           ...(opts.pageTrigger ? { pageTrigger: opts.pageTrigger } : {}),
         })
@@ -333,7 +344,7 @@ export function buildPageTools(
     {
       name: "hindsight_ingest_document",
       description:
-        "Save an external document or a block of durable notes/findings into this repository's " +
+        "Save an external document or a block of durable notes/findings into this project's " +
         "memory so it informs future recall and pages. Use for design notes, research, or " +
         "reference material you want remembered — not for the conversation you're already in " +
         "(that's captured automatically at session end). This is ALSO the correction mechanism: " +
@@ -377,4 +388,8 @@ export function buildPageTools(
       }),
     },
   ];
+  // The codebase survey (HINDSIGHT_DISABLE_HOOKS) is the plugin's own run, and saving what it
+  // learned with hindsight_ingest_document is its whole job, so it keeps the write tools.
+  if (opts.writeTools !== false || process.env.HINDSIGHT_DISABLE_HOOKS) return tools;
+  return tools.filter((t) => !WRITE_TOOL_NAMES.has(t.name));
 }

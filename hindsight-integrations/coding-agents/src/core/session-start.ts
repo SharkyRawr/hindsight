@@ -33,13 +33,15 @@ import { deriveBankIdOrSkip } from "./bank";
 import { brandWord } from "./brand";
 import { diag, readHookEvent } from "./diag";
 import { setLogLevel } from "./log";
-import { parsePageList, buildPagesPreamble, type PageRef } from "./page-injection";
+import { parsePageList, buildPagesPreamble, toolGuideOpts, type PageRef } from "./page-injection";
+import { loadSessionContext, type SessionContextClient } from "./session-context";
 import type { ClientOpts, RetainOpts } from "./hindsight";
-import type { RetainExtractionMode } from "./missions";
+import { buildPageTrigger, type PageTrigger, type RetainExtractionMode } from "./missions";
 import { buildRetainStamp } from "./retain-stamp";
 import { detectLegacyClaudePlugin, legacyClaudePluginWarning } from "./legacy";
-import { HindsightClient } from "./hindsight";
+import { HindsightClient, isNoAnswerError } from "./hindsight";
 import {
+  resetSessionCache,
   sessionCacheFile,
   sessionRootDir,
   stashPendingContext,
@@ -48,11 +50,18 @@ import {
 
 /** Minimal client shape `buildSessionStartContext` needs. */
 interface SeedContextClient {
-  listDocumentIds(tag: string, tagsMatch?: "all" | "all_strict"): Promise<Set<string>>;
+  listDocumentIds(
+    tag: string,
+    tagsMatch?: "all" | "all_strict",
+    timeoutMs?: number
+  ): Promise<Set<string>>;
   // Optional: lets the git note see a git-log document written at a commit HEAD is behind
   // (gitLogIsCurrent). The minimal test clients omit it and keep the exact-HEAD check.
   documentTags?(documentId: string): Promise<string[] | undefined>;
-  listPages(): Promise<unknown>;
+  listPages(opts?: { timeoutMs?: number }): Promise<unknown>;
+  // Optional: reads the `sessionContext` entries. The minimal test clients omit them.
+  getPage?: SessionContextClient["getPage"];
+  getMentalModel?: SessionContextClient["getMentalModel"];
   // Optional: whether the bank holds any document at all. Without it the first-prompt reflect is
   // never deferred — only a confirmed-empty bank is.
   hasDocuments?(): Promise<boolean>;
@@ -64,6 +73,12 @@ interface SeedContextClient {
     extractionMode?: RetainExtractionMode;
     defaults?: Record<string, unknown>;
   }): Promise<void>;
+  // Optional: seeds the pages when the deepen engine (which otherwise does it) is not started.
+  seedPages?(
+    pageTrigger?: PageTrigger,
+    pages?: Config["pages"],
+    customPages?: Config["customPages"]
+  ): Promise<void>;
   // Optional: used to write the survey-baseline marker (Option A). HindsightClient has it; the
   // minimal test clients omit it, and the baseline write guards on its presence.
   retain?(
@@ -81,14 +96,34 @@ interface SeedContextClient {
  * server's banner) plus the repo's bank. Shown on EVERY session start; "learning" on a cold
  * repo (first ingest running), "remembering" once the bank is warm.
  */
-export function buildSeedBanner(bankId: string, cold = true, gitNote?: string): string {
+export function buildSeedBanner(
+  bankId: string,
+  cold = true,
+  gitNote?: string,
+  color = false
+): string {
   // Two lines: what Hindsight DOES for this repo (value, not mechanism), then where the memory
   // lives + sync state. The brand word leads line 1 so the host TUI's message prefix lands there.
   const headline = cold
-    ? `${brandWord()} is learning this repo — ingesting its decisions, conventions and history`
-    : `${brandWord()} is tracking the decisions, conventions and history of this repo`;
+    ? `${brandWord(color)} is learning this repo — ingesting its decisions, conventions and history`
+    : `${brandWord(color)} is tracking the decisions, conventions and history of this repo`;
   const details = `  ↳ memory bank “${bankId}”` + (gitNote ? ` · ${gitNote}` : "");
   return `${headline}\n${details}`;
+}
+
+/** The banner when the server did not answer: say so, instead of the usual "tracking this repo"
+ *  that would claim memory is working (#6553). */
+export function buildUnreachableBanner(bankId: string, apiUrl: string, color = false): string {
+  let host = apiUrl;
+  try {
+    host = new URL(apiUrl).host; // never echo credentials or a path from the URL
+  } catch {
+    /* not a URL: show it as configured */
+  }
+  return (
+    `${brandWord(color)} can't reach ${host} — running without memory until it answers\n` +
+    `  ↳ memory bank “${bankId}”`
+  );
 }
 
 /**
@@ -160,6 +195,8 @@ export interface SessionStartHookSpec {
    *  throw. TraeCode uses this to keep `<repo>/.trae/mcp.json` registering its MCP server and to
    *  nudge when the workspace-MCP gate hides it (core/traecode-mcp.ts). */
   ensureMcpRegistration?: (cwd: string) => string | undefined;
+  /** The host paints terminal color codes in `systemMessage` — see HookSpec.color (#6502). */
+  color?: boolean;
 }
 
 /**
@@ -185,6 +222,8 @@ export async function buildSessionStartContext(args: {
   /** Registry key of the old Claude Code plugin still active for `cwd`; defaults to reading
    *  Claude's plugin files, and only for the claude-code harness. */
   detectLegacyPlugin?: (cwd: string) => string | undefined;
+  /** Paint the banner's brand word — SessionStartHookSpec.color. */
+  color?: boolean;
 }): Promise<SessionStartOutput> {
   const { cwd, bankId, cfg, client, stateDir } = args;
   const t0 = Date.now();
@@ -192,6 +231,9 @@ export async function buildSessionStartContext(args: {
   let gitDocIds: Set<string> | undefined; // the cold-check's doc set, reused by the banner's git note
   let bankEmpty = false; // true only when the server confirmed the bank holds no documents
   let deepening = false; // the background deepen engine was started, and configures the bank
+  // The server did not answer one call (down, unreachable, too slow): every later call would wait
+  // the same way, so they are skipped. Each one waited ~10s on a dead host, 21s in all (#6553).
+  let noAnswer = false;
   const harness = args.harness ?? "claude-code";
   const hasGit = args.hasGit ?? hasGitHistory;
   const startSeed = args.startSeed ?? startBackgroundSeed;
@@ -245,9 +287,10 @@ export async function buildSessionStartContext(args: {
       {
         let docIds: Set<string> | undefined;
         try {
-          docIds = await client.listDocumentIds("source:git", "all_strict");
-        } catch {
+          docIds = await client.listDocumentIds("source:git", "all_strict", cfg.injectTimeoutMs);
+        } catch (e) {
           docIds = undefined; // server unreachable: transient — do nothing, try again next session
+          noAnswer = isNoAnswerError(e);
         }
 
         // No git documents is not the whole story: under `gitIngest: "none"` none are ever
@@ -352,32 +395,55 @@ export async function buildSessionStartContext(args: {
     }
   }
 
-  if (!deepening) {
+  if (!deepening && !noAnswer) {
     // The deepen engine is what configures the bank; without it a session write-back would name a
     // `conversation` strategy the bank does not have, and the server would extract it with its
     // generic rules (CL-Bench: "The user is working on Question 11", "The agent ran a query").
-    await client
+    // Best-effort: an unreachable server is retried next session.
+    const configured = await client
       .configureBankSettings?.({
         manage: cfg.manageBankConfig,
         extractionMode: cfg.retainExtractionMode,
         defaults: cfg.defaultBankConfig,
       })
-      .catch(() => {}); // best-effort: an unreachable server is retried next session
+      .then(
+        () => true,
+        (e: unknown) => {
+          noAnswer = isNoAnswerError(e);
+          return false;
+        }
+      );
+    // A directory with no git history gets its pages here too (#5982): they are written from the
+    // bank's memories, not from git, so only `autoSeed: false` (which also stops deepen) skips them.
+    // Only once the settings went through: a server that just timed out on them would otherwise
+    // make the session start wait out a second timeout for nothing.
+    if (configured && cfg.autoSeed !== false) {
+      // Best-effort, like the settings above.
+      await client.seedPages?.(buildPageTrigger(cfg), cfg.pages, cfg.customPages).catch(() => {});
+    }
   }
 
   let pages: PageRef[] = [];
-  try {
-    pages = parsePageList(await client.listPages());
-  } catch {
-    if (client.pagesSupported === false) {
-      diag(harness, "pages_unavailable", { bank: bankId });
+  if (!noAnswer) {
+    try {
+      pages = parsePageList(await client.listPages({ timeoutMs: cfg.injectTimeoutMs }));
+    } catch (e) {
+      noAnswer = isNoAnswerError(e);
+      if (client.pagesSupported === false) {
+        diag(harness, "pages_unavailable", { bank: bankId });
+      }
+      /* fail-open preamble */
     }
-    /* fail-open preamble */
   }
-  const additionalContext = buildPagesPreamble(pages, {
-    reflectOnNewGoals: cfg.autoInject !== "reflect",
-    extra: cfg.toolGuideExtra,
-  });
+  let additionalContext = buildPagesPreamble(pages, toolGuideOpts(cfg));
+  if (!noAnswer && client.getPage && client.getMentalModel) {
+    const pinned = await loadSessionContext(
+      { getPage: client.getPage.bind(client), getMentalModel: client.getMentalModel.bind(client) },
+      cfg.sessionContext,
+      harness
+    );
+    if (pinned) additionalContext += `\n\n${pinned}`;
+  }
   // An empty page roster is NOT an empty bank: a bank with memories and no pages still answers a
   // reflect (#5209), so only the confirmed-empty probe above defers it.
   const deferInitialReflect = bankEmpty;
@@ -395,7 +461,9 @@ export async function buildSessionStartContext(args: {
       cold: cold === true,
     }).catch(() => undefined);
   }
-  systemMessage = buildSeedBanner(bankId, cold === true, gitNote);
+  systemMessage = noAnswer
+    ? buildUnreachableBanner(bankId, cfg.apiUrl, args.color === true)
+    : buildSeedBanner(bankId, cold === true, gitNote, args.color === true);
 
   // The old per-agent plugin keeps running next to this one until the user removes it — say so
   // where they will see it. Only Claude Code had that plugin.
@@ -408,10 +476,20 @@ export async function buildSessionStartContext(args: {
   }
 
   // ALWAYS record the session start (warm sessions used to log nothing — undebuggable).
-  diag(harness, "session_start", { bank: bankId, cold, pages: pages.length, ms: Date.now() - t0 });
+  diag(harness, "session_start", {
+    bank: bankId,
+    cold,
+    pages: pages.length,
+    noAnswer,
+    ms: Date.now() - t0,
+  });
 
   return { systemMessage, additionalContext, deferInitialReflect };
 }
+
+/** Hosts that report a compaction with an event of its own rather than a SessionStart: Kimi's
+ *  `PostCompact` and Cursor's `preCompact`. They are wired to the SessionStart entry. */
+const COMPACTION_EVENTS = new Set(["PostCompact", "preCompact"]);
 
 /** Run one SessionStart hook invocation: stdin event in, (maybe) an additionalContext object on stdout. */
 export async function runSessionStartHook(
@@ -432,6 +510,17 @@ export async function runSessionStartHook(
     const { harness } = spec;
     const { cwd: rawCwd, sessionId } = spec.parse(ev);
     const cwd = rawCwd || process.cwd();
+
+    // A compaction is a new session start (#6527): the model kept a summary and lost the memory
+    // and page roster it was shown, so the next prompt delivers both again. Hosts that restart the
+    // session say so with SessionStart `source: "compact"` (Claude Code, Codex, Qwen Code, Factory
+    // Droid) and get the rest of this hook too; a bare compaction event only resets.
+    const compactionEvent = COMPACTION_EVENTS.has(ev.hook_event_name as string);
+    if ((compactionEvent || ev.source === "compact") && sessionId) {
+      resetSessionCache(sessionCacheFile(harness, sessionId));
+      diag(harness, "session_compacted", { session: sessionId });
+    }
+    if (compactionEvent) return;
 
     let cfg = loadConfig({ harness });
     setLogLevel(cfg.logLevel);
@@ -463,12 +552,24 @@ export async function runSessionStartHook(
     const client = makeClient({
       apiUrl: cfg.apiUrl,
       apiToken: cfg.apiToken,
+      headers: cfg.apiHeaders,
       bank: bankId,
       maxParallelRetains: cfg.maxParallelRetains,
       observationScopes: cfg.observationScopes,
+      // Seeds the pages itself when deepen does not run (no git history, gitIngest "none"), so
+      // without it a bank's own `pageScope` never reached those pages (#6526).
+      pageScope: cfg.pageScope,
     });
 
-    const out = await buildSessionStartContext({ cwd, sessionRoot, bankId, cfg, client, harness });
+    const out = await buildSessionStartContext({
+      cwd,
+      sessionRoot,
+      bankId,
+      cfg,
+      client,
+      harness,
+      color: spec.color,
+    });
     // The registration's banner hint (e.g. TraeCode's workspace-MCP gate) rides the same
     // user-facing message as the legacy-plugin warning — the banner is the only visible channel.
     if (mcpHint)

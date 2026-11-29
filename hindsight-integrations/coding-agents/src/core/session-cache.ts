@@ -1,4 +1,12 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { PageRef } from "./page-injection";
@@ -16,6 +24,8 @@ export interface SessionCache {
    *  HOOK_INJECT_ATTEMPTS). Named for reflect like `reflectAnswer` above, whose name also predates
    *  the other two sources. */
   reflectAttempts?: number;
+  /** The user turn the auto-inject source last ran on; `autoInjectEveryTurns` counts from here. */
+  injectedAtTurn?: number;
   /** SessionStart saw a new/empty bank; consume this on prompt one, then allow reflect. */
   deferInitialReflect?: boolean;
   pages?: { atTurn: number; list: PageRef[] };
@@ -66,6 +76,19 @@ export function writeSessionCache(cacheFile: string, cache: SessionCache): void 
   }
 }
 
+/**
+ * Forget what this session has been shown, as if it had just started (#6527). A compaction drops
+ * the injected memory and the page roster from the model's context, so the next prompt must
+ * deliver both again: with no cache file it is the session's first prompt once more.
+ */
+export function resetSessionCache(cacheFile: string): void {
+  try {
+    rmSync(cacheFile, { force: true });
+  } catch {
+    /* session state is best-effort */
+  }
+}
+
 /** Context a prompt hook could not deliver itself, waiting for the session's next tool hook (see
  *  HookSpec.toolHook). Its own file: `buildHookOutput` rewrites the session cache every turn. */
 function pendingContextFile(harness: string, sessionId: string): string {
@@ -103,6 +126,29 @@ export function takePendingContext(harness: string, sessionId: string): string |
   } finally {
     rmSync(claimed, { force: true });
   }
+}
+
+/**
+ * Claim a user message for recall: true only when `mark` (its transcript position) is past the last
+ * one claimed in this session. For a host whose prompt hook fires on every model step and carries no
+ * prompt (Antigravity), so a step recalls only a user message newer than the last one recalled (#6944).
+ * Its own file, like the pending context: `buildHookOutput` rewrites the session cache every turn.
+ */
+export function claimPromptMark(harness: string, sessionId: string, mark: number): boolean {
+  const path = join(tmpdir(), `hindsight-${harness}`, `${sessionId}.recalled`);
+  let last = -1;
+  try {
+    last = Number(readFileSync(path, "utf8"));
+  } catch {
+    /* nothing recalled yet this session */
+  }
+  if (Number.isFinite(last) && mark <= last) return false;
+  try {
+    writeFileAtomic(path, String(mark));
+  } catch {
+    /* best-effort: a lost mark costs one repeat recall, never a missed one */
+  }
+  return true;
 }
 
 /** The session root's own file, deliberately NOT the shared session cache — see sessionRootDir. */
@@ -179,14 +225,68 @@ export function fileUsageCursorStore(harness: string): UsageCursorStore {
   };
 }
 
+const CURSOR_SUFFIX = ".retain.json";
+
 /** The cursor's own file, deliberately NOT the shared session cache — see fileCursorStore. */
 function cursorFile(harness: string, sessionId: string): string {
-  return join(tmpdir(), `hindsight-${harness}`, `${sessionId}.retain.json`);
+  return join(tmpdir(), `hindsight-${harness}`, `${sessionId}${CURSOR_SUFFIX}`);
+}
+
+/** A session still owing a write-back: its last replace was never confirmed (`dirty`) or it holds
+ *  appends that never landed (`pending`). */
+export interface OrphanedCursor {
+  sessionId: string;
+  cursor: RetainCursor;
 }
 
 /**
- * Retain cursor for the hook harnesses: Stop runs in a fresh process every time, so "what have I
- * already written" cannot live in memory.
+ * This harness's sessions whose last write-back failed and that nobody has touched for `idleMs` —
+ * the ones no later Stop of their own will ever retry, because the session ended (#6097). Ones
+ * older than `maxAgeMs` are left alone: their transcript is likely gone, and retrying them on every
+ * Stop forever would cost a request each time for nothing.
+ */
+export function orphanedCursors(
+  harness: string,
+  opts: { idleMs: number; maxAgeMs: number; now?: number }
+): OrphanedCursor[] {
+  const dir = join(tmpdir(), `hindsight-${harness}`);
+  const now = opts.now ?? Date.now();
+  let names: string[];
+  try {
+    names = readdirSync(dir).filter((n) => n.endsWith(CURSOR_SUFFIX));
+  } catch {
+    return [];
+  }
+  const out: { mtime: number; found: OrphanedCursor }[] = [];
+  for (const name of names) {
+    try {
+      const file = join(dir, name);
+      const mtime = statSync(file).mtimeMs;
+      if (now - mtime < opts.idleMs || now - mtime > opts.maxAgeMs) continue;
+      const cursor = JSON.parse(readFileSync(file, "utf8")) as RetainCursor;
+      if (!cursor.dirty && !cursor.pending?.length) continue;
+      out.push({
+        mtime,
+        found: { sessionId: name.slice(0, -CURSOR_SUFFIX.length), cursor },
+      });
+    } catch {
+      /* unreadable or half-written: not ours to guess at */
+    }
+  }
+  // Newest first: the most recent loss is the one most likely to still have its transcript.
+  return out.sort((a, b) => b.mtime - a.mtime).map((o) => o.found);
+}
+
+const cursorStores = new Map<string, RetainCursorStore>();
+
+/**
+ * Retain cursor for every harness. A hook harness's Stop runs in a fresh process every time, so
+ * "what have I already written" cannot live in memory; a persistent-plugin host keeps it here too, so
+ * a write that failed before the host exited is still owed after it (#6559).
+ *
+ * ONE store per harness per process: core/chat.ts serializes a session's write-backs per store
+ * object, and dsh (a core per workspace) or a replay alongside a live save would otherwise hold two
+ * stores for one session's file and race on its document.
  *
  * It lives in its OWN file rather than a field of the session cache. It shared that file until now,
  * and the prompt hook — which writes a fresh `{turns, reflectAnswer, pages}` object rather than
@@ -200,6 +300,12 @@ function cursorFile(harness: string, sessionId: string): string {
  * means the next retain replaces the whole document, exactly as it did before appends existed.
  */
 export function fileCursorStore(harness: string): RetainCursorStore {
+  let store = cursorStores.get(harness);
+  if (!store) cursorStores.set(harness, (store = newFileCursorStore(harness)));
+  return store;
+}
+
+function newFileCursorStore(harness: string): RetainCursorStore {
   return {
     read: (sessionId) => {
       try {

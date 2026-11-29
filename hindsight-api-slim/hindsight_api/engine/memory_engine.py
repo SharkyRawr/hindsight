@@ -700,6 +700,7 @@ from .embeddings import (
 )
 from .interface import BankConfigState, BankTemplateImportWrite, MemoryEngineInterface
 from .memories import sql_memories
+from .memories.base import StatsSummaryAggregates
 from .memories.base import watermark_may_postdate as _may_need_refresh
 from .page_markdown import EMPTY_PAGE_NOTICE
 from .schema import _is_oracle, fq_table
@@ -1960,6 +1961,21 @@ class MemoryTimeseriesBucketData:
         }
 
 
+# A year, leap or not: the stats summary returns one bucket per active hour, so the window is capped.
+_STATS_SUMMARY_MAX_WINDOW = timedelta(days=366)
+
+
+@dataclass
+class StatsSummaryData:
+    """A bank's window summed up (engine-side): per-hour counts plus the store's aggregates."""
+
+    bank_id: str
+    start_date: str
+    end_date: str
+    hours: list[MemoryTimeseriesBucketData]
+    aggregates: StatsSummaryAggregates
+
+
 @dataclass(frozen=True)
 class _ChunkSlot:
     """One rank position in a recall's chunk order: a fact's own chunk, or an observation.
@@ -3045,7 +3061,7 @@ class MemoryEngine(MemoryEngineInterface):
                                 Defaults to decision_model.decision_engine, the shared engine built
                                 from HINDSIGHT_API_DECISION_MODEL_*. Recall's reranker and consolidation
                                 triage are handed this same callable.
-            query_analyzer: Query analyzer implementation. If not provided, uses DateparserQueryAnalyzer.
+            query_analyzer: Query analyzer implementation. If not provided, uses HINDSIGHT_API_QUERY_ANALYZER (text2date by default).
             pool_min_size: Minimum number of connections in the pool. Defaults to HINDSIGHT_API_DB_POOL_MIN_SIZE.
             pool_max_size: Maximum number of connections in the pool. Defaults to HINDSIGHT_API_DB_POOL_MAX_SIZE.
             db_command_timeout: PostgreSQL command timeout in seconds. Defaults to HINDSIGHT_API_DB_COMMAND_TIMEOUT.
@@ -3162,9 +3178,9 @@ class MemoryEngine(MemoryEngineInterface):
         if query_analyzer is not None:
             self.query_analyzer = query_analyzer
         else:
-            from .query_analyzer import DateparserQueryAnalyzer
+            from .query_analyzer import create_query_analyzer
 
-            self.query_analyzer = DateparserQueryAnalyzer(languages=config.query_analyzer_languages)
+            self.query_analyzer = create_query_analyzer(config.query_analyzer, config.query_analyzer_languages)
 
         # Resolve each operation's effective per-request defaults: a per-op override
         # (``HINDSIGHT_API_RETAIN_LLM_TIMEOUT``, ``..._MAX_RETRIES``, ``..._INITIAL_BACKOFF``,
@@ -11572,6 +11588,9 @@ class MemoryEngine(MemoryEngineInterface):
                         chunk_id=r.chunk_id,
                         tags=r.tags,
                         source_fact_ids=source_fact_ids_by_obs.get(r.id) if request.include_source_facts else None,
+                        # The column defaults to 1 on raw facts too, where it counts nothing: only an
+                        # observation has sources, so only an observation reports how many (#6966).
+                        proof_count=r.proof_count if r.fact_type == "observation" else None,
                         scores=scores_by_id.get(r.id),
                         attachment_ids=r.attachment_ids,
                     )
@@ -13997,7 +14016,6 @@ class MemoryEngine(MemoryEngineInterface):
         event_date: "datetime | None" = None,
         strategy: str | None = None,
         overrides: dict | None = None,
-        agent_name: str | None = None,
         request_context: "RequestContext",
     ) -> "DryRunExtractionResult":
         """Run fact extraction ONLY — no entity resolution, links, embeddings, or persistence.
@@ -14005,8 +14023,8 @@ class MemoryEngine(MemoryEngineInterface):
         Returns candidate facts (a subset of the ``list_memory_units`` item shape) plus the LLM token
         usage, so callers can diff a mission's extraction output against stored memories without
         mutating the bank. Every prompt-affecting setting is overridable per call via ``overrides``
-        (e.g. to test a candidate retain mission). ``agent_name`` is deprecated (describe the speaker
-        in ``context`` instead) but still overrides the narrator when supplied, for backwards compatibility.
+        (e.g. to test a candidate retain mission). It never primes a narrator, exactly as retain doesn't:
+        a caller who wants to name the speaker says so in ``context``.
         Side-effect-free and idempotent.
         """
 
@@ -14121,9 +14139,10 @@ class MemoryEngine(MemoryEngineInterface):
                 usage=chunked.usage,
             )
 
-        # No narrator unless the caller passed one. The bank's display `name` is deliberately
-        # NOT consulted: it leaked into extracted fact text (#3962), and retain no longer
-        # derives a narrator from it either, so a dry run must mirror what retain would do.
+        # No narrator: retain primes none (#3962), and a dry run must build the prompt retain builds.
+        # The dry run used to honour the deprecated request field `agent_name` as a narrator
+        # override; that made it test a "Narrator:" prompt production never sends, so the field
+        # is still accepted by the endpoint but no longer reaches extraction.
         retain_llm = self._retain_llm_config.with_config(resolved_config, bank_id=bank_id, operation="retain")
         facts, chunks, usage = await fact_extraction.extract_facts_from_text(
             text=canonical.text,
@@ -14132,7 +14151,6 @@ class MemoryEngine(MemoryEngineInterface):
             vlm_config=self._vlm_config,
             config=resolved_config,
             context=context,
-            agent_name=agent_name,
             attachment_loader=attachment_loader,
         )
 
@@ -17743,6 +17761,77 @@ class MemoryEngine(MemoryEngineInterface):
             "time_field": time_field,
             "buckets": [b.as_dict() for b in buckets],
         }
+
+    async def get_stats_summary(
+        self,
+        bank_id: str,
+        *,
+        start: datetime,
+        end: datetime,
+        request_context: "RequestContext",
+        entity_limit: int = 50,
+    ) -> StatsSummaryData:
+        """A bank's ``[start, end)`` summed up in the database.
+
+        Per-hour counts by fact type on UTC hours (only hours that have memories, so a
+        client can place them in its own time zone), plus the store's aggregates: the
+        window's documents and their coding agents, the most mentioned entities, the
+        strongest observation and the first memory. Tag-scoped callers only see what
+        their scope admits. The window is at most a (leap) year: hourly buckets grow with it.
+        """
+        await self._authenticate_tenant(request_context)
+        tag_scope = await self._authorize_bank_read(bank_id, BankReadOperation.GET_STATS_SUMMARY, request_context)
+        await self._require_bank_exists(bank_id)
+        if end <= start:
+            raise ValueError("end_date must be after start_date")
+        if end - start > _STATS_SUMMARY_MAX_WINDOW:
+            raise ValueError(f"The window can span at most {_STATS_SUMMARY_MAX_WINDOW.days} days")
+        from .memories import get_memories
+
+        async with self._store_read_conn(bank_id) as conn:
+            # The hours are the event-time timeseries: every store already answers it.
+            rows = await get_memories().memories_timeseries(
+                conn=conn,
+                fq_table=fq_table,
+                bank_id=bank_id,
+                time_field="mentioned_at",
+                trunc="hour",
+                since=start,
+                tag_groups=tag_scope,
+            )
+            aggregates = await get_memories().stats_summary(
+                conn=conn,
+                fq_table=fq_table,
+                bank_id=bank_id,
+                start=start,
+                end=end,
+                entity_limit=entity_limit,
+                tag_groups=tag_scope,
+            )
+
+        hours: dict[datetime, MemoryTimeseriesBucketData] = {}
+        for row in rows:
+            # Both dialects hand back the UTC hour; one of them without a zone.
+            when: datetime = row["bucket"]
+            bucket = when.replace(tzinfo=timezone.utc) if when.tzinfo is None else when.astimezone(timezone.utc)
+            # ponytail: the timeseries has no end, so a window in the past also reads up to now;
+            # give the store interface an end if past windows become common.
+            if bucket >= end:
+                continue
+            entry = hours.setdefault(bucket, MemoryTimeseriesBucketData(time=bucket.isoformat()))
+            if row["fact_type"] == "world":
+                entry.world += row["count"]
+            elif row["fact_type"] == "experience":
+                entry.experience += row["count"]
+            elif row["fact_type"] == "observation":
+                entry.observation += row["count"]
+        return StatsSummaryData(
+            bank_id=bank_id,
+            start_date=start.isoformat(),
+            end_date=end.isoformat(),
+            hours=[hours[k] for k in sorted(hours)],
+            aggregates=aggregates,
+        )
 
     async def get_entity(
         self,
@@ -21617,104 +21706,118 @@ class MemoryEngine(MemoryEngineInterface):
             # Moving a node into a folder changes that folder too: its pages must be writable.
             await self._require_page_subtree_writable(bank_id, request_context, new_parent)
         backend = await self._get_backend()
-        async with acquire_with_retry(backend) as conn:
-            async with conn.transaction():
-                if moving:
-                    # Structural tree writers lock this bank row before reading or
-                    # changing the hierarchy, serializing moves with creates/deletes.
-                    # A patch that only renames or only edits page options changes no
-                    # parent link and so takes no tree lock.
-                    await self._kp_lock_bank(conn, bank_id)
-                row = await conn.fetchrow(
-                    f"SELECT kind, mental_model_id FROM {fq_table('knowledge_pages')} WHERE bank_id = $1 AND id = $2",
-                    bank_id,
-                    node_id,
-                )
-                if row is None:
-                    return None
-                mental_model_id = row["mental_model_id"]
-                # Page options only exist on a page's backing model. Reporting this
-                # as "not found" is what the dedicated endpoint always did; the part
-                # that changes here is that the rename alongside it rolls back too.
-                if page_options and (row["kind"] != "page" or mental_model_id is None):
-                    return None
-
-                if moving:
-                    await self._kp_assert_folder_parent(conn, bank_id, new_parent)
-                    # Cycle guard: walk up from the new parent; if we reach node_id,
-                    # the move would create a loop. Done in Python so the check stays
-                    # dialect-agnostic (no recursive CTE).
-                    if new_parent is not None:
-                        parents = {
-                            r["id"]: r["parent_id"]
-                            for r in await conn.fetch(
-                                f"SELECT id, parent_id FROM {fq_table('knowledge_pages')} WHERE bank_id = $1",
-                                bank_id,
-                            )
-                        }
-                        # `seen` bounds the walk. The lock above stops this process
-                        # from creating a loop, but a tree corrupted before the lock
-                        # existed (or restored from such an export) would otherwise
-                        # spin here forever, holding a connection and an open
-                        # transaction. Refuse the move instead of hanging.
-                        seen: set[str] = set()
-                        cursor: str | None = new_parent
-                        while cursor is not None:
-                            if cursor == node_id:
-                                raise ValueError("Cannot move a node into its own subtree")
-                            if cursor in seen:
-                                raise ValueError(f"Page tree for bank '{bank_id}' contains a parent cycle")
-                            seen.add(cursor)
-                            cursor = parents.get(cursor)
-
-                node_updates: list[str] = []
-                node_params: list[Any] = [bank_id, node_id]
-                if name is not None:
-                    node_updates.append(f"name = ${len(node_params) + 1}")
-                    node_params.append(name)
-                if moving:
-                    node_updates.append(f"parent_id = ${len(node_params) + 1}")
-                    node_params.append(new_parent)
-                if node_updates:
-                    await conn.execute(
-                        f"UPDATE {fq_table('knowledge_pages')} "
-                        f"SET {', '.join(node_updates)}, updated_at = now() "
-                        f"WHERE bank_id = $1 AND id = $2",
-                        *node_params,
+        # The name the node ends up with, for the conflict message below.
+        target_name = name
+        try:
+            async with acquire_with_retry(backend) as conn:
+                async with conn.transaction():
+                    if moving:
+                        # Structural tree writers lock this bank row before reading or
+                        # changing the hierarchy, serializing moves with creates/deletes.
+                        # A patch that only renames or only edits page options changes no
+                        # parent link and so takes no tree lock.
+                        await self._kp_lock_bank(conn, bank_id)
+                    row = await conn.fetchrow(
+                        f"SELECT kind, name, mental_model_id FROM {fq_table('knowledge_pages')} "
+                        "WHERE bank_id = $1 AND id = $2",
+                        bank_id,
+                        node_id,
                     )
+                    if row is None:
+                        return None
+                    target_name = name if name is not None else row["name"]
+                    mental_model_id = row["mental_model_id"]
+                    # Page options only exist on a page's backing model. Reporting this
+                    # as "not found" is what the dedicated endpoint always did; the part
+                    # that changes here is that the rename alongside it rolls back too.
+                    if page_options and (row["kind"] != "page" or mental_model_id is None):
+                        return None
 
-                if mental_model_id is not None and (name is not None or page_options):
-                    # A page's searchable document is its backing mental model's name +
-                    # content, so a rename has to reach the model too (which also
-                    # re-tokenizes its search_vector). Written on the SAME connection
-                    # and transaction as the node row, so a knowledge_pages
-                    # name-uniqueness violation rolls this back with it. Folders carry
-                    # no backing model (mental_model_id is NULL) and skip this.
-                    #
-                    # update_mental_model owns these columns — including patching a
-                    # partial trigger over the stored one — so this reuses it rather
-                    # than restating its SQL, which would be free to drift.
-                    #
-                    # Already authorized above; the nested write must not re-invoke
-                    # the validator.
-                    with _authorize_nested_operations():
-                        await self.update_mental_model(
-                            bank_id=bank_id,
-                            mental_model_id=mental_model_id,
-                            name=name,
-                            source_query=source_query,
-                            tags=tags,
-                            max_tokens=max_tokens,
-                            trigger=trigger,
-                            conn=conn,
-                            request_context=request_context,
+                    if moving:
+                        await self._kp_assert_folder_parent(conn, bank_id, new_parent)
+                        # Cycle guard: walk up from the new parent; if we reach node_id,
+                        # the move would create a loop. Done in Python so the check stays
+                        # dialect-agnostic (no recursive CTE).
+                        if new_parent is not None:
+                            parents = {
+                                r["id"]: r["parent_id"]
+                                for r in await conn.fetch(
+                                    f"SELECT id, parent_id FROM {fq_table('knowledge_pages')} WHERE bank_id = $1",
+                                    bank_id,
+                                )
+                            }
+                            # `seen` bounds the walk. The lock above stops this process
+                            # from creating a loop, but a tree corrupted before the lock
+                            # existed (or restored from such an export) would otherwise
+                            # spin here forever, holding a connection and an open
+                            # transaction. Refuse the move instead of hanging.
+                            seen: set[str] = set()
+                            cursor: str | None = new_parent
+                            while cursor is not None:
+                                if cursor == node_id:
+                                    raise ValueError("Cannot move a node into its own subtree")
+                                if cursor in seen:
+                                    raise ValueError(f"Page tree for bank '{bank_id}' contains a parent cycle")
+                                seen.add(cursor)
+                                cursor = parents.get(cursor)
+
+                    node_updates: list[str] = []
+                    node_params: list[Any] = [bank_id, node_id]
+                    if name is not None:
+                        node_updates.append(f"name = ${len(node_params) + 1}")
+                        node_params.append(name)
+                    if moving:
+                        node_updates.append(f"parent_id = ${len(node_params) + 1}")
+                        node_params.append(new_parent)
+                    if node_updates:
+                        await conn.execute(
+                            f"UPDATE {fq_table('knowledge_pages')} "
+                            f"SET {', '.join(node_updates)}, updated_at = now() "
+                            f"WHERE bank_id = $1 AND id = $2",
+                            *node_params,
                         )
 
-                node_row = await conn.fetchrow(
-                    f"SELECT {self._KP_PAGE_SELECT} FROM {self._kp_join()} WHERE kp.bank_id = $1 AND kp.id = $2",
-                    bank_id,
-                    node_id,
-                )
+                    if mental_model_id is not None and (name is not None or page_options):
+                        # A page's searchable document is its backing mental model's name +
+                        # content, so a rename has to reach the model too (which also
+                        # re-tokenizes its search_vector). Written on the SAME connection
+                        # and transaction as the node row, so a knowledge_pages
+                        # name-uniqueness violation rolls this back with it. Folders carry
+                        # no backing model (mental_model_id is NULL) and skip this.
+                        #
+                        # update_mental_model owns these columns — including patching a
+                        # partial trigger over the stored one — so this reuses it rather
+                        # than restating its SQL, which would be free to drift.
+                        #
+                        # Already authorized above; the nested write must not re-invoke
+                        # the validator.
+                        with _authorize_nested_operations():
+                            await self.update_mental_model(
+                                bank_id=bank_id,
+                                mental_model_id=mental_model_id,
+                                name=name,
+                                source_query=source_query,
+                                tags=tags,
+                                max_tokens=max_tokens,
+                                trigger=trigger,
+                                conn=conn,
+                                request_context=request_context,
+                            )
+
+                    node_row = await conn.fetchrow(
+                        f"SELECT {self._KP_PAGE_SELECT} FROM {self._kp_join()} WHERE kp.bank_id = $1 AND kp.id = $2",
+                        bank_id,
+                        node_id,
+                    )
+        except asyncpg.UniqueViolationError as exc:
+            if getattr(exc, "constraint_name", None) != "uq_kp_folder_pagename":
+                raise
+            # The transaction rolled the whole patch back. A taken name is the
+            # caller's conflict, answered with the same 409 a create into that
+            # folder gets, not a server fault a client retries forever (#6920).
+            raise OperationValidationError(
+                f"A page named '{target_name}' already exists in this folder", status_code=409
+            ) from exc
         return self._row_to_page_node(node_row) if node_row else None
 
     async def delete_page_node(self, bank_id: str, node_id: str, *, request_context: "RequestContext") -> bool:

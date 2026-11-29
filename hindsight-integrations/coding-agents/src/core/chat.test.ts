@@ -367,6 +367,66 @@ describe("retainLiveSession — incremental write-back", () => {
     expect(new Set(ids).size).toBe(3);
   });
 
+  // The id names the whole history, not just the step before: the second B follows a different
+  // past than the first, so it is a new operation the server applies (#6988).
+  it("gives a branch revisited twice a fresh id each time (A → B → A → B, #6988)", async () => {
+    const { retain, client } = stubClient(false);
+    const cursors = memoryCursorStore();
+    const branchA = turns(3);
+    const branchB = [turn(0), turn(1), { role: "user", content: "sibling" }];
+    for (const branch of [branchA, branchB, branchA, branchB]) await write(client, branch, cursors);
+    const ids = retain.mock.calls.map((call) => call[5].operationId);
+    expect(new Set(ids).size).toBe(4);
+  });
+
+  // Same for an append: a rewind then the same turn typed again must not be deduped away (#6988).
+  it("gives the same turn appended again after a rewind a fresh id (#6988)", async () => {
+    const { retain, client } = stubClient();
+    const cursors = memoryCursorStore();
+    const yes = { role: "user", content: "yes" };
+    await write(client, turns(2), cursors);
+    await write(client, [...turns(2), yes], cursors);
+    await write(client, [turn(0), { role: "user", content: "edited" }], cursors);
+    await write(client, [turn(0), { role: "user", content: "edited" }, yes], cursors);
+    const calls = retain.mock.calls.map((call) => call[5]);
+    expect(calls.map((c) => c.updateMode)).toEqual([undefined, "append", undefined, "append"]);
+    expect(calls[3].operationId).not.toBe(calls[1].operationId);
+  });
+
+  // An unconfirmed replace keeps its id for a retry of the SAME transcript (#6559), and only that:
+  // when both earlier replaces landed with their replies lost, the return to A must not reuse A's
+  // first id, or the server dedupes it and the document keeps B (#5845).
+  it("does not reuse a failed replace's id once the transcript has changed (#5845, #6559)", async () => {
+    const { retain, client } = stubClient();
+    const cursors = memoryCursorStore();
+    const branchA = turns(3);
+    const branchB = [turn(0), turn(1), { role: "user", content: "sibling" }];
+    retain.mockRejectedValueOnce(new Error("reply lost"));
+    await expect(write(client, branchA, cursors)).rejects.toThrow("reply lost");
+    retain.mockRejectedValueOnce(new Error("reply lost"));
+    await expect(write(client, branchB, cursors)).rejects.toThrow("reply lost");
+    await write(client, branchA, cursors);
+    const ids = retain.mock.calls.map((call) => call[5].operationId);
+    expect(ids).toHaveLength(3);
+    expect(ids[2]).not.toBe(ids[0]);
+  });
+
+  // A LATER replace is based on a real position, not the empty first-save base: its retry of the
+  // same transcript must still go out as the same operation (#6559).
+  it("retries a lost later replace of the same transcript as the same operation (#6559)", async () => {
+    const { retain, client } = stubClient();
+    const cursors = memoryCursorStore();
+    await write(client, turns(3), cursors);
+    const rewritten = [turn(0), { role: "user", content: "edited" }, turn(2)];
+    retain.mockRejectedValueOnce(new Error("reply lost"));
+    await expect(write(client, rewritten, cursors)).rejects.toThrow("reply lost");
+    await write(client, rewritten, cursors);
+    const calls = retain.mock.calls;
+    expect(calls.map((call) => call[5].updateMode)).toEqual([undefined, undefined, undefined]);
+    expect(calls[2][5].operationId).toBe(calls[1][5].operationId);
+    expect(calls[1][5].operationId).not.toBe(calls[0][5].operationId);
+  });
+
   it("skips the write entirely when no turn was added", async () => {
     const { retain, client } = stubClient();
     const cursors = memoryCursorStore();
@@ -410,6 +470,7 @@ describe("retainLiveSession — incremental write-back", () => {
       appendSupported: true,
       // Accepted but never seen to complete (this stub cannot answer a status check): kept to check.
       ops: expect.arrayContaining([replay[5].operationId, tail[5].operationId]),
+      lastOp: tail[5].operationId,
     });
   });
 
@@ -773,12 +834,48 @@ describe("retainLiveSession — incremental write-back", () => {
     expect(retain).toHaveBeenCalledTimes(3); // attempt + 2 retries, then success
   });
 
-  it("does not retry a failure that is not a rate limit", async () => {
+  it("does not retry a request the server rejected (4xx)", async () => {
     const { retain, client } = stubClient();
-    retain.mockRejectedValue(new Error("500 boom"));
+    retain.mockRejectedValue(new Error("POST /v1/default/banks/b/memories -> 400 bad item"));
 
-    await expect(write(client, turns(3), memoryCursorStore())).rejects.toThrow("500 boom");
+    await expect(write(client, turns(3), memoryCursorStore())).rejects.toThrow("-> 400");
     expect(retain).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [
+      "the daemon is restarting",
+      new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } }),
+    ],
+    ["the request timed out", Object.assign(new Error("aborted"), { name: "TimeoutError" })],
+    ["the server failed", new Error("POST /v1/default/banks/b/memories -> 503 unavailable")],
+  ])("retries a write-back when %s (#6097)", async (_why, error) => {
+    // Only a rate limit used to be retried, so one refused connection lost a session's last turns.
+    vi.useFakeTimers();
+    try {
+      const { retain, client } = stubClient();
+      retain.mockRejectedValueOnce(error);
+      const cursors = memoryCursorStore();
+      const done = write(client, turns(3), cursors);
+      await vi.advanceTimersByTimeAsync(2000);
+      await done;
+      expect(retain).toHaveBeenCalledTimes(2);
+      expect(retain.mock.calls[1][5].operationId).toBe(retain.mock.calls[0][5].operationId);
+      expect(cursors.read("s1")?.dirty).toBeFalsy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the stamp on the cursor so a replay from another session can reuse it", async () => {
+    const { client } = stubClient();
+    const cursors = memoryCursorStore();
+    const stamp = { tags: ["env:work"], metadata: { repo: "acme" } };
+    await retainLiveSession(client, "s1", turns(2), "2026-01-01T00:00:00Z", "codex", {
+      cursors,
+      stamp,
+    });
+    expect(cursors.read("s1")?.stamp).toEqual(stamp);
   });
 
   it("keeps the write-back when the capability probe itself fails", async () => {

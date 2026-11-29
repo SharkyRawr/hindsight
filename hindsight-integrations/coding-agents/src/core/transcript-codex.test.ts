@@ -1,8 +1,19 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  closeSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { buildSync } from "esbuild";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { readCodexTranscript } from "./transcript-codex";
+import { codexOriginator, readCodexTranscript } from "./transcript-codex";
+import { setKeptToolInputs } from "./transcript-util";
 import { memoryUsageCursorStore, recordUsage, summarizeTurns } from "./usage";
 
 let root: string;
@@ -451,6 +462,45 @@ describe("readCodexTranscript", () => {
         { role: "action", content: "exec systemctl status service" },
       ]);
     });
+
+    it("names a direct exec_command call's command (`cmd`) in its action line, with no rule set", () => {
+      writeFileSync(
+        file,
+        item({
+          type: "function_call",
+          name: "exec_command",
+          arguments: JSON.stringify({ cmd: "ls" }),
+        })
+      );
+      expect(readCodexTranscript(file).map((t) => t.content)).toEqual(["exec_command ls"]);
+    });
+
+    it("keeps a reply command as said unless it failed, from items and direct calls (#6633)", () => {
+      setKeptToolInputs({ exec_command: { field: "command", match: "^send-reply " } });
+      try {
+        writeFileSync(
+          file,
+          [
+            toolItem({ type: "CommandExecution", command: "send-reply hi", status: "completed" }),
+            toolItem({ type: "CommandExecution", command: "send-reply lost", status: "failed" }),
+            toolItem({ type: "CommandExecution", command: "send-reply no", status: "declined" }),
+            item({
+              type: "function_call",
+              name: "exec_command",
+              arguments: JSON.stringify({ cmd: "send-reply direct" }),
+            }),
+          ].join("\n")
+        );
+        expect(readCodexTranscript(file).map(({ role, content }) => ({ role, content }))).toEqual([
+          { role: "assistant", content: "send-reply hi" },
+          { role: "action", content: "exec_command send-reply lost" },
+          { role: "action", content: "exec_command send-reply no" },
+          { role: "assistant", content: "send-reply direct" },
+        ]);
+      } finally {
+        setKeptToolInputs({});
+      }
+    });
   });
 });
 
@@ -609,5 +659,86 @@ describe("Codex provenance and assistant channels", () => {
   it("ignores malformed content arrays and continues to later valid turns", () => {
     writeFileSync(file, [annotated({}, {}), userItem("valid")].join("\n"));
     expect(readCodexTranscript(file)).toEqual([{ role: "user", content: "valid" }]);
+  });
+});
+
+describe("readCodexTranscript memory", () => {
+  // #6556: the reader held every parsed record — tool output included — until the end, so a 2GB
+  // rollout ran the Stop hook out of heap. Read a rollout three times larger than a capped heap in a
+  // child process: holding the discarded output aborts it, keeping only the turns does not.
+  it("reads a rollout of discarded tool output larger than the heap", () => {
+    const bundle = join(root, "codex.cjs");
+    buildSync({
+      entryPoints: [join(__dirname, "transcript-codex.ts")],
+      bundle: true,
+      platform: "node",
+      format: "cjs",
+      outfile: bundle,
+      logLevel: "silent",
+    });
+    const fd = openSync(file, "w");
+    writeSync(fd, `${userEvent(text("hello big session"))}\n`);
+    const output = "x".repeat(1_000_000);
+    for (let i = 0; i < 200; i++) {
+      writeSync(
+        fd,
+        `${item({ type: "function_call_output", call_id: `c${i}`, output: `${output}${i}` })}\n`
+      );
+    }
+    writeSync(
+      fd,
+      item({ type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] })
+    );
+    closeSync(fd);
+
+    const child = spawnSync(
+      process.execPath,
+      [
+        "--max-old-space-size=64",
+        "-e",
+        "process.stdout.write(JSON.stringify(require(process.argv[1]).readCodexTranscript(process.argv[2])))",
+        bundle,
+        file,
+      ],
+      { encoding: "utf8" }
+    );
+    expect(child.stderr).not.toMatch(/heap out of memory/);
+    expect(child.status).toBe(0);
+    expect(JSON.parse(child.stdout)).toEqual([
+      { role: "user", content: "hello big session" },
+      { role: "assistant", content: "done" },
+    ]);
+  }, 30_000);
+});
+
+describe("codexOriginator (#5507)", () => {
+  const rollout = (payload: Record<string, unknown>): string => {
+    writeFileSync(
+      file,
+      `${JSON.stringify({ type: "session_meta", payload: { id: "a", ...payload } })}\n`
+    );
+    return file;
+  };
+
+  it("reads the originator from the session_meta header", () => {
+    expect(codexOriginator(rollout({ originator: "Claude Code", source: "exec" }))).toBe(
+      "Claude Code"
+    );
+  });
+
+  it("a sub-agent thread reports its own originator, whatever kind of sub-agent it is", () => {
+    const spawned = { subagent: { thread_spawn: { parent_thread_id: "p", depth: 1 } } };
+    expect(codexOriginator(rollout({ originator: "Claude Code", source: spawned }))).toBe(
+      "Claude Code"
+    );
+    expect(
+      codexOriginator(rollout({ originator: "Claude Code", source: { subagent: "review" } }))
+    ).toBe("Claude Code");
+  });
+
+  it("no header, or no file, yields undefined so the session is retained", () => {
+    writeFileSync(file, `${JSON.stringify({ type: "response_item", payload: {} })}\n`);
+    expect(codexOriginator(file)).toBe(undefined);
+    expect(codexOriginator(join(root, "missing.jsonl"))).toBe(undefined);
   });
 });

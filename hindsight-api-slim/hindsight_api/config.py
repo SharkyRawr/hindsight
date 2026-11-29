@@ -827,6 +827,7 @@ ENV_TEXT_SEARCH_EXTENSION_NATIVE_LANGUAGE = "HINDSIGHT_API_TEXT_SEARCH_EXTENSION
 ENV_TEXT_SEARCH_EXTENSION_PG_SEARCH_TOKENIZER = "HINDSIGHT_API_TEXT_SEARCH_EXTENSION_PG_SEARCH_TOKENIZER"
 ENV_TEXT_SEARCH_EXTENSION_PG_SEARCH_FUNCTION_SCHEMA = "HINDSIGHT_API_TEXT_SEARCH_EXTENSION_PG_SEARCH_FUNCTION_SCHEMA"
 ENV_LLM_OUTPUT_LANGUAGE = "HINDSIGHT_API_LLM_OUTPUT_LANGUAGE"
+ENV_QUERY_ANALYZER = "HINDSIGHT_API_QUERY_ANALYZER"
 ENV_QUERY_ANALYZER_LANGUAGES = "HINDSIGHT_API_QUERY_ANALYZER_LANGUAGES"
 
 ENV_HOST = "HINDSIGHT_API_HOST"
@@ -958,6 +959,7 @@ ENV_LLM_DEBUG_DUMP_4XX = "HINDSIGHT_API_LLM_DEBUG_DUMP_4XX"
 ENV_RETAIN_MAX_COMPLETION_TOKENS = "HINDSIGHT_API_RETAIN_MAX_COMPLETION_TOKENS"
 ENV_RETAIN_CHUNK_SIZE = "HINDSIGHT_API_RETAIN_CHUNK_SIZE"
 ENV_RETAIN_STRUCTURED_CHUNK_SIZE = "HINDSIGHT_API_RETAIN_STRUCTURED_CHUNK_SIZE"
+ENV_RETAIN_CHUNK_CONTEXT_TOKENS = "HINDSIGHT_API_RETAIN_CHUNK_CONTEXT_TOKENS"
 ENV_RETAIN_EXTRACT_CAUSAL_LINKS = "HINDSIGHT_API_RETAIN_EXTRACT_CAUSAL_LINKS"
 ENV_RETAIN_OPTIONAL_FACT_DIMENSIONS = "HINDSIGHT_API_RETAIN_OPTIONAL_FACT_DIMENSIONS"
 ENV_RETAIN_EXTRACTION_MODE = "HINDSIGHT_API_RETAIN_EXTRACTION_MODE"
@@ -2052,6 +2054,8 @@ DEFAULT_BANK_STATS_CACHE_MAX_ENTRIES = 1024  # LRU bound across (schema, bank) k
 # Retain settings
 DEFAULT_RETAIN_MAX_COMPLETION_TOKENS = 64000  # Max tokens for fact extraction LLM call
 DEFAULT_RETAIN_CHUNK_SIZE = 3000  # Max chars per chunk for fact extraction
+# Tokens of each neighbouring chunk shown to extraction as read-only context (0 = off, #6645)
+DEFAULT_RETAIN_CHUNK_CONTEXT_TOKENS = 0
 DEFAULT_RETAIN_EXTRACT_CAUSAL_LINKS = True  # Extract causal links between facts
 # Let a fact leave when/where/who/why empty instead of filling them with "N/A" (#4457).
 # Off by default because it is not free: the four fields become `string | null` and the
@@ -2456,6 +2460,10 @@ DEFAULT_ENABLE_RERANKING = True  # Cross-encoder rerank of the fused candidates
 # "fixed": thinking_budget = recall_budget_fixed_<level> (preserves legacy behavior)
 # "adaptive": thinking_budget = round(max_tokens * recall_budget_adaptive_<level>),
 #             clamped to [recall_budget_min, recall_budget_max]
+# How recall finds the dates in a query: text2date (a small multilingual model, numpy only) or
+# dateparser (the previous path: dateparser plus hand-written rules).
+QUERY_ANALYZERS = ("text2date", "dateparser")
+DEFAULT_QUERY_ANALYZER = "text2date"
 RECALL_BUDGET_FUNCTIONS = ("fixed", "adaptive")
 DEFAULT_RECALL_BUDGET_FUNCTION = "fixed"
 DEFAULT_RECALL_BUDGET_FIXED_LOW = 100
@@ -2850,6 +2858,18 @@ def _validate_default_timezone(name: str) -> str:
         )
         return DEFAULT_DEFAULT_TIMEZONE
     return name
+
+
+def _validate_query_analyzer(name: str) -> str:
+    """Validate and normalize the recall query analyzer."""
+    name_lower = name.strip().lower()
+    if name_lower not in QUERY_ANALYZERS:
+        logger.warning(
+            f"Invalid query analyzer '{name}', must be one of {QUERY_ANALYZERS}. "
+            f"Defaulting to '{DEFAULT_QUERY_ANALYZER}'."
+        )
+        return DEFAULT_QUERY_ANALYZER
+    return name_lower
 
 
 def _validate_recall_budget_function(function: str) -> str:
@@ -3666,6 +3686,8 @@ class HindsightConfig:
     # ParadeDB pg_search function schema (default: "paradedb", e.g. "pgsearch"
     # for certain managed PostgreSQL distributions).
     text_search_extension_pg_search_function_schema: str
+    # How recall finds the dates in a query: "text2date" (default) or "dateparser".
+    query_analyzer: str
     # Restrict dateparser's language detection in the recall temporal analyzer
     # (comma-separated ISO codes, e.g. "en" or "en,zh"). Empty keeps full
     # auto-detection across all 200+ locales. Restricting is much faster and
@@ -4097,6 +4119,7 @@ class HindsightConfig:
     retain_max_completion_tokens: int
     retain_chunk_size: int
     retain_structured_chunk_size: int | None
+    retain_chunk_context_tokens: int
     retain_extract_causal_links: bool
     retain_optional_fact_dimensions: bool
     retain_extraction_mode: str
@@ -5029,7 +5052,7 @@ class HindsightConfig:
                     "  1. Install local ML deps: pip install hindsight-api[local-ml]\n"
                     "  2. Use a remote provider instead:\n"
                     "     HINDSIGHT_API_EMBEDDINGS_PROVIDER=openai (or gemini, tei)\n"
-                    "     HINDSIGHT_API_RERANKER_PROVIDER=none (or tei)",
+                    "     HINDSIGHT_API_RERANKER_PROVIDER=rrf (or tei)",
                     " and ".join(missing),
                 )
 
@@ -5156,6 +5179,7 @@ class HindsightConfig:
                 ENV_TEXT_SEARCH_EXTENSION_PG_SEARCH_FUNCTION_SCHEMA,
                 DEFAULT_TEXT_SEARCH_EXTENSION_PG_SEARCH_FUNCTION_SCHEMA,
             ),
+            query_analyzer=_validate_query_analyzer(os.getenv(ENV_QUERY_ANALYZER, DEFAULT_QUERY_ANALYZER)),
             query_analyzer_languages=(
                 [code.strip().lower() for code in raw.split(",") if code.strip()] or None
                 if (raw := os.getenv(ENV_QUERY_ANALYZER_LANGUAGES, "").strip())
@@ -5944,6 +5968,9 @@ class HindsightConfig:
             retain_structured_chunk_size=_parse_optional_positive_int(
                 ENV_RETAIN_STRUCTURED_CHUNK_SIZE,
                 os.getenv(ENV_RETAIN_STRUCTURED_CHUNK_SIZE),
+            ),
+            retain_chunk_context_tokens=int(
+                os.getenv(ENV_RETAIN_CHUNK_CONTEXT_TOKENS, str(DEFAULT_RETAIN_CHUNK_CONTEXT_TOKENS))
             ),
             retain_extract_causal_links=os.getenv(
                 ENV_RETAIN_EXTRACT_CAUSAL_LINKS, str(DEFAULT_RETAIN_EXTRACT_CAUSAL_LINKS)

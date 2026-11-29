@@ -1188,9 +1188,11 @@ impl ApiClient {
                 .client
                 .get_page_tree(
                     bank_id,
+                    // Server default (metadata): the tree view shows each page's staleness.
+                    None,
                     filter.tag_groups.as_deref(),
                     filter.tags(),
-                    filter.tags_match,
+                    filter.tags_match.clone(),
                     None,
                 )
                 .humanized()
@@ -1264,7 +1266,7 @@ impl ApiClient {
                     query,
                     filter.tag_groups.as_deref(),
                     filter.tags(),
-                    filter.tags_match,
+                    filter.tags_match.clone(),
                     None,
                 )
                 .humanized()

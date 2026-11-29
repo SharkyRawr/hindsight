@@ -42,7 +42,7 @@ const UNRELATED_PROMPT = "completely unrelated banana smoothie question";
 function makeClient(
   overrides: Partial<{
     reflect: (query: string, opts: { budget?: string; timeoutMs: number }) => Promise<string>;
-    listPages: () => Promise<unknown>;
+    listPages: (opts?: { timeoutMs?: number }) => Promise<unknown>;
     getPage: (pageId: string) => Promise<unknown>;
     searchPages: (
       query: string,
@@ -62,6 +62,78 @@ function makeClient(
 }
 
 describe("buildHookOutput", () => {
+  describe("autoInjectEveryTurns (#5713)", () => {
+    const turn = (
+      cfg: ReturnType<typeof resolveConfig>,
+      client: ReturnType<typeof makeClient>,
+      prompt: string
+    ) => buildHookOutput({ harness: "claude-code", prompt, cfg, client, cacheFile });
+
+    it("recalls again every N turns with the current prompt, silently", async () => {
+      const cfg = resolveConfig({ autoInject: "recall", autoInjectEveryTurns: 2 });
+      const client = makeClient({ recallObservations: vi.fn(async () => ["An observation."]) });
+      const t1 = await turn(cfg, client, "first topic");
+      const t2 = await turn(cfg, client, "second topic");
+      const t3 = await turn(cfg, client, "third topic");
+      expect(client.recallObservations).toHaveBeenCalledTimes(2);
+      expect(client.recallObservations).toHaveBeenLastCalledWith("third topic", expect.anything());
+      expect(t2.context ?? "").not.toContain("<hindsight_memory>");
+      expect(t3.context).toContain("<hindsight_memory>");
+      // The first injection is announced; a refresh is not.
+      expect(t1.notice).toContain("goal");
+      expect(t3.notice).toBeUndefined();
+    });
+
+    it("default recalls once per session", async () => {
+      const cfg = resolveConfig({ autoInject: "recall" });
+      const client = makeClient({ recallObservations: vi.fn(async () => ["An observation."]) });
+      for (const p of ["a", "b", "c"]) await turn(cfg, client, p);
+      expect(client.recallObservations).toHaveBeenCalledTimes(1);
+    });
+
+    it("reflect ignores it", async () => {
+      const cfg = resolveConfig({ autoInject: "reflect", autoInjectEveryTurns: 1 });
+      const client = makeClient();
+      for (const p of ["a", "b", "c"]) await turn(cfg, client, p);
+      expect(client.reflect).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("notice is plain text unless the host paints color (#6502)", async () => {
+    const plain = await buildHookOutput({
+      harness: "dcode",
+      prompt: UNRELATED_PROMPT,
+      cfg: resolveConfig({}),
+      client: makeClient(),
+      cacheFile,
+    });
+    expect(plain.notice).toMatch(/^Hindsight · goal/);
+    expect(plain.notice).not.toContain("\x1b");
+    rmSync(cacheFile, { force: true });
+    const painted = await buildHookOutput({
+      harness: "claude-code",
+      prompt: UNRELATED_PROMPT,
+      cfg: resolveConfig({}),
+      client: makeClient(),
+      cacheFile,
+      color: true,
+    });
+    expect(painted.notice).toContain("\x1b[38;2;");
+  });
+
+  it("writeTools false: the memory block does not ask for a correction doc (#6487)", async () => {
+    const out = await buildHookOutput({
+      harness: "claude-code",
+      prompt: UNRELATED_PROMPT,
+      cfg: resolveConfig({ writeTools: false }),
+      client: makeClient(),
+      cacheFile,
+    });
+    expect(out.context).toContain("REFLECT_ANSWER");
+    expect(out.context).not.toContain("hindsight_ingest_document");
+    expect(out.context).not.toContain("hindsight_capture_initiative");
+  });
+
   it("turn 1: injects the reflect answer wrapped in the system-injection preamble", async () => {
     const cfg = resolveConfig({});
     const client = makeClient();
@@ -221,7 +293,7 @@ describe("buildHookOutput", () => {
       .map((line) => JSON.parse(line))
       .find((entry) => entry.event === "reflect_failed");
     expect(failed.bank).toBe("coding-agent::demo");
-    expect(failed.timeoutMs).toBe(20_000);
+    expect(failed.timeoutMs).toBe(15_000);
     // Past describeError's default 200-char cut, where the root cause usually sits.
     expect(failed.error).toContain("upstream LLM rejected the turn");
   });
@@ -256,7 +328,47 @@ describe("buildHookOutput", () => {
     expect(result.context).not.toContain("<hindsight_memory>");
   });
 
-  it("uses a bounded low-budget reflect with the 20000ms default timeout", async () => {
+  // #6167: run after reflect with no limit, the page list pushed the hook past the host's 30s.
+  it("fetches the page list alongside reflect, bounded by injectTimeoutMs", async () => {
+    const cfg = resolveConfig({ injectTimeoutMs: 1234 });
+    let finishReflect: (answer: string) => void = () => {};
+    const client = makeClient({
+      reflect: vi.fn(() => new Promise<string>((resolve) => (finishReflect = resolve))),
+    });
+    const pending = buildHookOutput({
+      harness: "claude-code",
+      prompt: "p",
+      cfg,
+      client,
+      cacheFile,
+    });
+    await vi.waitFor(() => expect(client.reflect).toHaveBeenCalled());
+    // Reflect has not answered, yet the page list already went out with its own limit.
+    expect(client.listPages).toHaveBeenCalledWith({ timeoutMs: 1234 });
+    finishReflect("REFLECT_ANSWER");
+    const out = await pending;
+    expect(out.pages.map((p) => p.title)).toEqual(["Uploader guide"]);
+  });
+
+  it("a page list that fails keeps the reflect answer", async () => {
+    const cfg = resolveConfig({});
+    const client = makeClient({
+      listPages: async () => {
+        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      },
+    });
+    const out = await buildHookOutput({
+      harness: "claude-code",
+      prompt: "p",
+      cfg,
+      client,
+      cacheFile,
+    });
+    expect(out.context).toContain("REFLECT_ANSWER");
+    expect(out.pages).toEqual([]);
+  });
+
+  it("uses a bounded low-budget reflect with the 15000ms default timeout", async () => {
     const cfg = resolveConfig({});
     const client = makeClient();
     await buildHookOutput({
@@ -268,7 +380,7 @@ describe("buildHookOutput", () => {
     });
     expect(client.reflect).toHaveBeenCalledWith(buildReflectQuery("the prompt"), {
       budget: "low",
-      timeoutMs: 20000,
+      timeoutMs: 15000,
     });
   });
 
@@ -290,7 +402,7 @@ describe("buildHookOutput", () => {
   });
 
   describe("reflect fallback (timeout / 5xx)", () => {
-    const timedOut = () => new ReflectError("reflect timed out after 20000ms", undefined, true);
+    const timedOut = () => new ReflectError("reflect timed out after 15000ms", undefined, true);
     const serverError = () => new ReflectError("reflect 502 bad gateway", 502, false);
     const HIT = { id: "kp-1", name: "Upload retries", snippet: "200ms  jitter\nwindow" };
 
@@ -318,7 +430,7 @@ describe("buildHookOutput", () => {
             client,
             cacheFile,
           });
-          const budget = injectTimeoutMs ?? 7000;
+          const budget = injectTimeoutMs ?? 5000;
           expect(client.searchPages).toHaveBeenCalledWith(MATCHING_PROMPT, {
             timeoutMs: budget,
           });
@@ -500,7 +612,7 @@ describe("buildHookOutput", () => {
         });
         const retrieve = autoInject === "pages" ? client.searchPages : client.recallObservations;
         expect(retrieve).toHaveBeenCalledWith(MATCHING_PROMPT, {
-          timeoutMs: injectTimeoutMs ?? 7000,
+          timeoutMs: injectTimeoutMs ?? 5000,
         });
         expect(client.reflect).not.toHaveBeenCalled();
       }
@@ -605,6 +717,50 @@ describe("buildHookOutput", () => {
     expect((recallObservations.mock.calls.at(-1)![0] as string).length).toBe(1000);
   });
 
+  it("injectQueryMaxChars caps what pages and recall search with, never the reflect goal (#5089)", async () => {
+    const recallObservations = vi.fn(
+      async (_q: string, _o: { timeoutMs: number }) => [] as string[]
+    );
+    const searchPages = vi.fn(
+      async (_q: string, _o?: { timeoutMs?: number }) =>
+        [] as { id: string; name: string; snippet: string }[]
+    );
+    const client = makeClient({ recallObservations, searchPages });
+    const prompt = "🧠".repeat(10) + "word ".repeat(400);
+    const run = async (raw: Parameters<typeof resolveConfig>[0]) => {
+      rmSync(cacheFile, { force: true });
+      await buildHookOutput({
+        harness: "claude-code",
+        prompt,
+        cfg: resolveConfig(raw),
+        client,
+        cacheFile,
+      });
+    };
+    await run({ autoInject: "recall", injectQueryMaxChars: 5 });
+    // Code points, so the emoji pair is never split.
+    expect(recallObservations.mock.calls.at(-1)![0]).toBe("🧠".repeat(5));
+    await run({ autoInject: "pages", injectQueryMaxChars: 30 });
+    expect(searchPages.mock.calls.at(-1)![0]).toBe(Array.from(prompt).slice(0, 30).join(""));
+    // A cap above the built-in bounds changes nothing.
+    await run({ autoInject: "pages", injectQueryMaxChars: 100_000 });
+    expect(searchPages.mock.calls.at(-1)![0]).toBe(prompt.slice(0, 500));
+    // Unset = today's query.
+    await run({ autoInject: "pages" });
+    expect(searchPages.mock.calls.at(-1)![0]).toBe(prompt.slice(0, 500));
+    // Reflect's goal is the whole prompt either way.
+    const reflect = makeClient();
+    rmSync(cacheFile, { force: true });
+    await buildHookOutput({
+      harness: "claude-code",
+      prompt,
+      cfg: resolveConfig({ autoInject: "reflect", injectQueryMaxChars: 5 }),
+      client: reflect,
+      cacheFile,
+    });
+    expect(String(vi.mocked(reflect.reflect).mock.calls[0]![0])).toContain("word word");
+  });
+
   it("autoInject recall: injects recalled observations, never reflects or searches pages", async () => {
     const client = makeClient({
       recallObservations: vi.fn(async () => ["Uploads retry 3 times."]),
@@ -667,16 +823,8 @@ describe("buildHookOutput", () => {
     });
     expect(client.reflect).not.toHaveBeenCalled();
     expect(out.context ?? "").not.toContain("<hindsight_memory>");
-    // Tool-only mode's pull trigger: the roster refresh must carry the pages-first rule.
-    const cfg2 = resolveConfig({ autoReflect: false, pageRefreshEveryTurns: 1 });
-    const out2 = await buildHookOutput({
-      harness: "claude-code",
-      prompt: "next",
-      cfg: cfg2,
-      client,
-      cacheFile,
-    });
-    expect(out2.context ?? "").toContain("NEW task or goal");
+    // Tool-only mode's pull trigger: the session's full guide carries the pages-first rule.
+    expect(out.context ?? "").toContain("NEW task or goal");
   });
 
   it("fetches the page ROSTER (ids + titles, no content) on the first turn; nothing injected from it", async () => {
@@ -763,6 +911,14 @@ describe("buildHookOutput", () => {
     expect(t2.context).toContain("deliberately NOT listed here");
     // reflect block is NOT re-injected on cadence turns (injected once, on the reflect turn)
     expect(t2.context).not.toContain("REFLECT_ANSWER");
+    // turn 4: a later refresh is the one-line reminder, not the guide again (#6597)
+    const turn = () =>
+      buildHookOutput({ harness: "claude-code", prompt: UNRELATED_PROMPT, cfg, client, cacheFile });
+    await turn();
+    const t4 = await turn();
+    expect(t4.context).toContain("<hindsight_page_refresh>");
+    expect(t4.context).toContain("search them (hindsight_search_pages)");
+    expect(t4.context).not.toContain("CREDITING IS NOT OPTIONAL");
   });
 
   it("listPages rejection: no throw, reflect block still returned, turn still counted", async () => {

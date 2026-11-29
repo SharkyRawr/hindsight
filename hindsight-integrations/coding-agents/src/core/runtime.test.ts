@@ -1,11 +1,20 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveConfig } from "./config";
 import type { HindsightClient } from "./hindsight";
 import { RuntimeCore } from "./runtime";
+
+// The replay builds its own client per orphan bank (core/retain-hook.ts); hand it this stub.
+const replayRetain = vi.hoisted(() => vi.fn(async (..._args: unknown[]) => {}));
+vi.mock("./hindsight", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./hindsight")>()),
+  HindsightClient: function () {
+    return { bank: "bank-1", retain: replayRetain, supportsAppendRetain: async () => true };
+  },
+}));
 
 // The real ensureDaemon shells out (uvx/cargo probes) and spawns a detached process; only WHERE it
 // is called from is under test here — the deciding itself is covered in daemon.test.ts.
@@ -72,6 +81,27 @@ describe("RuntimeCore", () => {
     expect(runtime.getInjection(a)).toBeUndefined();
   });
 
+  it("treats a compaction as a new session start: memory and preamble come back (#6527)", async () => {
+    const client = {
+      listDocumentIds: vi.fn(async () => new Set(["git:existing"])),
+      listPages: vi.fn(async () => ({ items: [] })),
+      reflect: vi.fn(async () => "a memory"),
+    } as unknown as HindsightClient;
+    const runtime = new RuntimeCore(client, "bank-1", resolveConfig({}));
+    const id = `session-compact-${randomUUID()}`;
+
+    await runtime.onPrompt(id, "first prompt");
+    await runtime.onPrompt(id, "second prompt");
+    expect(runtime.getInjection(id)).not.toContain("a memory");
+
+    runtime.onCompacted(id);
+    expect(runtime.getInjection(id)).toBeUndefined();
+    await runtime.onPrompt(id, "after the compaction");
+    expect(client.reflect).toHaveBeenCalledTimes(2);
+    expect(runtime.getInjection(id)).toContain("a memory");
+    expect(runtime.getInjection(id)).toContain("<hindsight_pages>");
+  });
+
   it("sends the tool guide once on turn 1: the preamble, not also the roster refresh (#5977)", async () => {
     const client = {
       listDocumentIds: vi.fn(async () => new Set(["git:existing"])),
@@ -87,6 +117,27 @@ describe("RuntimeCore", () => {
 
     await runtime.onPrompt(id, "second prompt");
     expect(runtime.getInjection(id)).toContain("<hindsight_page_refresh>");
+  });
+
+  it("adds the sessionContext entries on turn 1 only (#5714)", async () => {
+    const client = {
+      listDocumentIds: vi.fn(async () => new Set(["git:existing"])),
+      listPages: vi.fn(async () => ({ items: [] })),
+      reflect: vi.fn(async () => "a memory"),
+      getMentalModel: vi.fn(async () => ({ name: "Standing rules", content: "Tests first." })),
+    } as unknown as HindsightClient;
+    const runtime = new RuntimeCore(
+      client,
+      "bank-1",
+      resolveConfig({ sessionContext: ["mm-rules"] })
+    );
+    const id = `session-ctx-${randomUUID()}`;
+
+    await runtime.onPrompt(id, "first prompt");
+    expect(runtime.getInjection(id)).toContain("## Standing rules\nTests first.");
+
+    await runtime.onPrompt(id, "second prompt");
+    expect(runtime.getInjection(id)).not.toContain("Standing rules");
   });
 
   it("drops a host's injected tags from the prompt before reflecting on it (#6488)", async () => {
@@ -127,6 +178,32 @@ describe("RuntimeCore", () => {
     const toast = notify.mock.calls.find(([title]) => title.includes("recalled"));
     expect(toast?.[1]).toContain("Hindsight");
     expect(toast?.[1]).not.toContain("\x1b");
+  });
+
+  it("the session-start toast drops the brand word its title already carries (#6553)", async () => {
+    const noAnswer = Object.assign(new TypeError("fetch failed"), {
+      cause: { code: "UND_ERR_CONNECT_TIMEOUT" },
+    });
+    const client = {
+      listDocumentIds: vi.fn(async () => new Set(["git:existing"])),
+      listPages: vi.fn(async () => {
+        throw noAnswer;
+      }),
+    } as unknown as HindsightClient;
+    const runtime = new RuntimeCore(
+      client,
+      "bank-1",
+      resolveConfig({ apiUrl: "http://10.255.255.1:9077", autoSeed: false })
+    );
+    const notify = vi.fn();
+    runtime.setNotifier(notify);
+
+    await runtime.seedIfCold("/definitely-not-a-git-repository");
+
+    expect(notify).toHaveBeenCalledWith(
+      "Hindsight",
+      expect.stringMatching(/^Can't reach 10\.255\.255\.1:9077/)
+    );
   });
 
   it("the page roster tracks the pages a SESSION sees, not the ones plugin load saw", async () => {
@@ -303,6 +380,110 @@ describe("RuntimeCore session-idle write-back", () => {
     await expect(runtime.onSessionIdle("s5")).resolves.toBeUndefined();
     expect(retained).toHaveLength(0);
   });
+
+  /**
+   * A compaction (or a resume onto an earlier snapshot) hands idle a SHORTER transcript. The old
+   * growth-only count skipped every idle after that until the session out-grew its pre-compaction
+   * length — in practice, never (#6314). These run the real write path, so the mode each save picks
+   * is the one the server would get.
+   */
+  describe("after the transcript shrinks (#6314)", () => {
+    const turns = (n: number, tag = "t") =>
+      Array.from({ length: n }, (_, i) => turn(i % 2 ? "assistant" : "user", `${tag}${i}`));
+
+    /** An append-capable client recording each save's mode and the turn lines it carried. */
+    function appendClient() {
+      const sent: { mode: string; lines: string[] }[] = [];
+      const client = {
+        bank: "bank-1",
+        supportsAppendRetain: async () => true,
+        retain: vi.fn(async (content: string, ...rest: unknown[]) => {
+          const opts = rest[4] as { updateMode?: string };
+          const mode = opts.updateMode ?? "replace";
+          // A replace leads with the REF-ID header line; only turn lines are compared below.
+          const lines = content.split("\n").slice(mode === "replace" ? 1 : 0);
+          sent.push({ mode, lines });
+        }),
+      } as unknown as HindsightClient;
+      return { client, sent };
+    }
+
+    async function idleWith(runtime: RuntimeCore, session: string, list: unknown[]) {
+      runtime.setTranscriptSource(async () => list as never);
+      await runtime.onSessionIdle(session);
+      await runtime.flush();
+    }
+
+    it("keeps writing after a compaction: replaces once, then appends again", async () => {
+      const { client, sent } = appendClient();
+      const runtime = new RuntimeCore(client, "bank-1", resolveConfig({}));
+
+      await idleWith(runtime, "c1", turns(6));
+      await idleWith(runtime, "c1", turns(8));
+      expect(sent.map((s) => s.mode)).toEqual(["replace", "append"]);
+      expect(sent[1].lines).toHaveLength(2);
+
+      // Compaction: a summary plus the recent tail, far shorter than the 8 turns written.
+      const compacted = [turn("user", "summary of turns 0-5"), ...turns(8).slice(6)];
+      await idleWith(runtime, "c1", compacted);
+      expect(sent).toHaveLength(3);
+      expect(sent[2].mode).toBe("replace");
+      expect(sent[2].lines.join("\n")).toContain("summary of turns 0-5");
+
+      // The same compacted transcript again is a repeat idle, not new work.
+      await idleWith(runtime, "c1", compacted);
+      expect(sent).toHaveLength(3);
+
+      // The session goes on. Each new turn is written — as an append onto the compacted document —
+      // although the transcript is still far shorter than before the compaction.
+      await idleWith(runtime, "c1", [...compacted, turn("user", "next question")]);
+      await idleWith(runtime, "c1", [
+        ...compacted,
+        turn("user", "next question"),
+        turn("assistant", "next answer"),
+      ]);
+      expect(sent.slice(3)).toEqual([
+        { mode: "append", lines: [expect.stringContaining("next question")] },
+        { mode: "append", lines: [expect.stringContaining("next answer")] },
+      ]);
+    });
+
+    it("replaces when a resume restores an earlier, shorter snapshot", async () => {
+      const { client, sent } = appendClient();
+      const runtime = new RuntimeCore(client, "bank-1", resolveConfig({}));
+
+      await idleWith(runtime, "c2", turns(10));
+      await idleWith(runtime, "c2", turns(4)); // a strict prefix of what was written
+      expect(sent.map((s) => s.mode)).toEqual(["replace", "replace"]);
+      expect(sent[1].lines).toHaveLength(4);
+
+      await idleWith(runtime, "c2", turns(5));
+      expect(sent[2]).toEqual({ mode: "append", lines: [expect.stringContaining("t4")] });
+    });
+
+    it("replaces a rewrite that lands on the same turn count", async () => {
+      // A count-based guard misses this one even without the shrink: same length, new content.
+      const { client, sent } = appendClient();
+      const runtime = new RuntimeCore(client, "bank-1", resolveConfig({}));
+
+      await idleWith(runtime, "c3", turns(4));
+      await idleWith(runtime, "c3", turns(4, "rewritten"));
+      expect(sent.map((s) => s.mode)).toEqual(["replace", "replace"]);
+      expect(sent[1].lines.join("\n")).toContain("rewritten0");
+    });
+
+    it("tracks each session on its own: one session's compaction does not gate another", async () => {
+      const { client, sent } = appendClient();
+      const runtime = new RuntimeCore(client, "bank-1", resolveConfig({}));
+
+      await idleWith(runtime, "big", turns(20));
+      await idleWith(runtime, "small", turns(2));
+      await idleWith(runtime, "big", turns(3, "compacted"));
+      await idleWith(runtime, "small", turns(2)); // unchanged: skipped
+      expect(sent.map((s) => s.mode)).toEqual(["replace", "replace", "replace"]);
+      expect(client.retain).toHaveBeenCalledTimes(3);
+    });
+  });
 });
 
 /**
@@ -427,5 +608,104 @@ describe("RuntimeCore.flush", () => {
     release?.();
     await done;
     expect(client.retain).toHaveBeenCalledOnce();
+  });
+});
+
+/**
+ * A persistent-plugin host keeps its turns in memory, so a session whose last write-back failed
+ * before the host exited was never retried (#6559). Its cursor now stays on disk marked as owed, and
+ * a later process replays it through the host's session store, the same shared replay the hook
+ * harnesses run on every Stop.
+ */
+describe("RuntimeCore replay of a failed session after a restart (#6559)", () => {
+  // Dated, as dsh and opencode turns are: the replay rebuilds the save from the turns alone.
+  const turns = (text: string) =>
+    [
+      { role: "user", content: text, timestamp: "2026-01-01T00:00:00.000Z" },
+      { role: "assistant", content: "reply", timestamp: "2026-01-01T00:00:01.000Z" },
+    ] as never;
+  const operationIdOf = (call: unknown[]) => (call[5] as { operationId?: string }).operationId;
+  const client = (retain: (...args: unknown[]) => Promise<void>) =>
+    ({ bank: "bank-1", retain: vi.fn(retain), supportsAppendRetain: async () => true }) as never;
+  const ok = async () => {};
+  const down = async () => {
+    throw new Error("POST /memories -> 503");
+  };
+  /** Each test is its own harness, so no other test's owed sessions are in its temp folder. */
+  let harness: string;
+
+  /** One host process: it writes back `sessionId`, then exits. */
+  async function start(
+    retain: (...args: unknown[]) => Promise<void>,
+    sessionId: string,
+    pastSessions?: (id: string) => Promise<never>
+  ): Promise<void> {
+    const core = new RuntimeCore(
+      client(retain),
+      "bank-1",
+      resolveConfig({}),
+      harness,
+      "/repos/one"
+    );
+    core.setTranscriptSource(async () => turns(sessionId));
+    if (pastSessions) core.setPastSessionSource(pastSessions);
+    await core.onSessionIdle(sessionId);
+    await core.flush();
+  }
+
+  /** The first process: Hindsight is down, the write-back fails, the host quits. */
+  async function failedThenQuit(retain: (...args: unknown[]) => Promise<void> = down) {
+    await start(retain, "orig");
+    // Long enough ago that it is no longer a session that might still be running.
+    const cursor = join(tmpdir(), `hindsight-${harness}`, "orig.retain.json");
+    const anHourAgo = new Date(Date.now() - 60 * 60 * 1000);
+    utimesSync(cursor, anHourAgo, anHourAgo);
+  }
+
+  beforeEach(() => {
+    harness = `replay-${randomUUID()}`;
+    replayRetain.mockClear();
+    // The replay loads the config itself; Cloud without a token would count as disabled.
+    vi.stubEnv("HINDSIGHT_API_TOKEN", "test-key");
+  });
+  afterEach(() => void vi.unstubAllEnvs());
+
+  // The server may have taken the first save and only the response was lost: the replay has to be
+  // the SAME operation, so the server collapses it instead of extracting the session twice.
+  it("replays a first save whose response was lost as the same operation", async () => {
+    const lost = vi.fn(async (..._args: unknown[]) => down());
+    await failedThenQuit(lost);
+    await start(ok, "second", async (id) => turns(id));
+    expect(replayRetain).toHaveBeenCalledOnce();
+    expect(operationIdOf(replayRetain.mock.calls[0]!)).toBe(operationIdOf(lost.mock.calls[0]!));
+  });
+
+  it("replays it from the host's store on a later start, exactly once across two", async () => {
+    await failedThenQuit();
+    const fetch = vi.fn(async (id: string) => turns(id));
+
+    await start(ok, "second", fetch);
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("orig");
+    expect(replayRetain).toHaveBeenCalledOnce();
+    expect(replayRetain.mock.calls[0]![0]).toContain("orig");
+
+    await start(ok, "third", fetch);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(replayRetain).toHaveBeenCalledOnce();
+  });
+
+  it("does nothing on a host that cannot read a past session", async () => {
+    await failedThenQuit();
+    await start(ok, "second");
+    expect(replayRetain).not.toHaveBeenCalled();
+  });
+
+  // Only a save that landed says the server is back; one that failed would just fail the replay too.
+  it("does not start a replay from a save that failed", async () => {
+    await failedThenQuit();
+    const fetch = vi.fn(async (id: string) => turns(id));
+    await start(down, "second", fetch);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(replayRetain).not.toHaveBeenCalled();
   });
 });
