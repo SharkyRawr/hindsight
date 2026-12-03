@@ -51,6 +51,7 @@ from hindsight_api.engine.structured_output import provider_json_schema, strict_
 from hindsight_api.metrics import get_metrics_collector
 from hindsight_api.worker.stage import set_stage
 
+from ..llm_wrapper import validate_reply
 from ..response_models import LLMCallResult
 from .codex_auth import (
     _CODEX_CLIENT_ID,
@@ -643,7 +644,7 @@ class CodexLLM(LLMInterface):
         if response_format is not None and hasattr(response_format, "model_json_schema"):
             schema = strict_json_schema(response_format) if strict_schema else provider_json_schema(response_format)
             if not strict_schema:
-                schema_msg = f"\n\nYou must respond with valid JSON matching this schema:\n{json.dumps(schema, indent=2, ensure_ascii=False)}"
+                schema_msg = f"\n\nYou must respond with valid JSON matching this schema:\n{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}"
                 system_instruction += schema_msg
 
         # Build Codex request payload
@@ -749,7 +750,7 @@ class CodexLLM(LLMInterface):
                     if skip_validation:
                         result = json_data
                     else:
-                        result = response_format.model_validate(json_data)
+                        result = validate_reply(response_format, json_data)
                 else:
                     result = content
 

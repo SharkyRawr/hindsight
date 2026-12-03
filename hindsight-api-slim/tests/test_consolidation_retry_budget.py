@@ -306,13 +306,16 @@ class TestConsolidationFailureClassification:
 
     @pytest.mark.asyncio
     async def test_transport_error_still_retries(self, mock_llm_config, mock_config):
-        """Transport-shaped failures keep the full outer budget — this is the case it exists for."""
+        """Transport-shaped failures keep the full outer budget — this is the case it exists for.
+        Exhausted on a single fact, it is reported as an outage, so the caller retries the
+        operation later instead of marking the fact failed (#7025)."""
         mock_config.consolidation_max_attempts = 3
         mock_llm_config.call.side_effect = ConnectionResetError("connection reset")
 
         result = await self._run(mock_llm_config, mock_config)
 
         assert result.failed
+        assert isinstance(result.outage, ConnectionResetError)
         assert mock_llm_config.call.call_count == 3
 
     @pytest.mark.asyncio

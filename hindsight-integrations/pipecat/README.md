@@ -1,6 +1,6 @@
 # Hindsight Pipecat Integration
 
-Persistent long-term memory for [Pipecat](https://github.com/pipecat-ai/pipecat) voice AI pipelines via [Hindsight](https://vectorize.io/hindsight). A single `FrameProcessor` slots between your user context aggregator and LLM service — recalling relevant memories before each turn and retaining conversation content after.
+Persistent long-term memory for [Pipecat](https://github.com/pipecat-ai/pipecat) voice AI pipelines via [Hindsight](https://hindsight.ai). A single `FrameProcessor` slots between your user context aggregator and LLM service — recalling relevant memories before each turn and retaining conversation content after.
 
 ## Quick Start
 
@@ -8,7 +8,7 @@ Persistent long-term memory for [Pipecat](https://github.com/pipecat-ai/pipecat)
 pip install hindsight-pipecat
 ```
 
-> ✨ **Recommended: [Hindsight Cloud](https://ui.hindsight.vectorize.io)** — free tier, no self-hosting required. Sign up and grab an API key in under a minute.
+> ✨ **Recommended: [Hindsight Cloud](https://ui.hindsight.ai)** — free tier, no self-hosting required. Sign up and grab an API key in under a minute.
 
 ```python
 from pipecat.pipeline.pipeline import Pipeline
@@ -16,7 +16,7 @@ from hindsight_pipecat import HindsightMemoryService
 
 memory = HindsightMemoryService(
     bank_id="user-123",
-    hindsight_api_url="https://api.hindsight.vectorize.io",
+    hindsight_api_url="https://api.hindsight.ai",
     api_key="hsk_...",  # or set HINDSIGHT_API_KEY env var
 )
 
@@ -43,7 +43,7 @@ memory = HindsightMemoryService(
 )
 ```
 
-See the [Hindsight installation guide](https://hindsight.vectorize.io/developer/installation) for self-hosting setup.
+See the [Hindsight installation guide](https://hindsight.ai/oss/developer/installation) for self-hosting setup.
 
 ## How It Works
 
@@ -59,7 +59,7 @@ New turn starts
 On each `LLMContextFrame`:
 
 1. **Retain** — any new complete user+assistant turn pairs are sent to Hindsight asynchronously (non-blocking)
-2. **Recall** — the latest user message is used as the search query; results are injected as a system message before the LLM sees the context
+2. **Recall** — the latest user message is used as the search query; results go in a `<hindsight_memories>` system message just before that user message, replacing the previous turn's block (or removing it when nothing was recalled). Your own system prompt stays first, so it still reaches the LLM as its system instruction
 3. **Forward** — the enriched context frame is pushed downstream
 
 Memory accumulates across calls. By the third or fourth turn, recall starts surfacing useful context that the pipeline didn't have to re-establish.
@@ -75,7 +75,7 @@ export HINDSIGHT_API_LLM_API_KEY=your-api-key
 hindsight-api  # starts on http://localhost:8888
 ```
 
-**Hindsight Cloud:** [Sign up](https://ui.hindsight.vectorize.io) — no self-hosting required.
+**Hindsight Cloud:** [Sign up](https://ui.hindsight.ai) — no self-hosting required.
 
 ## Configuration
 
@@ -98,7 +98,7 @@ HindsightMemoryService(
 from hindsight_pipecat import configure
 
 configure(
-    hindsight_api_url="https://api.hindsight.vectorize.io",  # Hindsight Cloud (default)
+    hindsight_api_url="https://api.hindsight.ai",  # Hindsight Cloud (default)
     api_key="hsk_...",
     recall_budget="mid",
 )

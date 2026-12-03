@@ -1,5 +1,6 @@
 """GET /observation-tree: a bank's observations come back as topic files, every one exactly once."""
 
+import asyncio
 import json
 import threading
 import uuid
@@ -227,3 +228,84 @@ async def test_observation_tree_of_a_store_owned_bank_reads_each_observation_onc
     assert response.status_code == 200, response.text
     assert response.json() == expected
     assert any(f["about"] for f in _files(expected) if f["kind"] == "topic")
+
+
+@pytest.mark.asyncio
+async def test_observation_tree_is_the_same_when_entities_are_read_in_pages(
+    api_client: httpx.AsyncClient, memory: MemoryEngine, request_context: RequestContext, monkeypatch
+):
+    """The entities are resolved a page of observations at a time, so a large bank does not
+    hold the event loop on one huge query (#7029). Paging must not change the tree."""
+    from hindsight_api.engine import memory_engine
+
+    bank_id = f"test-observation-tree-{uuid.uuid4().hex[:8]}"
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+    pool = await memory._get_pool()
+    async with pool.acquire() as conn:
+        subjects = {
+            "redis": ["Redis", "TTL"],
+            "gpu": ["GPU", "vLLM"],
+            "s3": ["S3", "bucket"],
+            "pg": ["Postgres", "locking"],
+        }
+        for subject, entities in subjects.items():
+            await _seed(conn, bank_id, subject, entities, 20)
+
+    whole = await api_client.get(f"/v1/default/banks/{bank_id}/observations/tree")
+    monkeypatch.setattr(memory_engine, "_OBSERVATION_TREE_ENTITY_PAGE", 7)
+    paged = await api_client.get(f"/v1/default/banks/{bank_id}/observations/tree")
+
+    assert whole.status_code == paged.status_code == 200
+    assert paged.json() == whole.json()
+    assert [f for f in _files(paged.json()) if f["kind"] == "topic" and f["about"]]
+
+
+@pytest.mark.asyncio
+async def test_observation_tree_builds_one_at_a_time_per_bank_and_stops_when_abandoned(
+    memory: MemoryEngine, request_context: RequestContext, monkeypatch
+):
+    """Each build holds every observation in memory: a burst of them on a big bank OOM-killed the
+    server (#7029). So a bank runs one build at a time, and an abandoned build stops its worker
+    thread instead of running on for nobody."""
+    from hindsight_api.engine import observation_tree
+
+    bank_id = f"test-observation-tree-single-{uuid.uuid4().hex[:8]}"
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+    pool = await memory._get_pool()
+    async with pool.acquire() as conn:
+        await _seed(conn, bank_id, "redis", ["Redis"], 3)
+
+    running = 0
+    most = 0
+    started = threading.Event()
+    stopped = threading.Event()
+    real = observation_tree.build_observation_tree
+
+    def slow_build(observations, bank_title, tz, stop):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        started.set()
+        try:
+            # Stands in for a build that takes minutes: only its stop event ends it early.
+            if stop.wait(timeout=5):
+                stopped.set()
+                raise observation_tree.BuildStopped
+            return real(observations, bank_title, tz, stop)
+        finally:
+            running -= 1
+
+    monkeypatch.setattr(observation_tree, "build_observation_tree", slow_build)
+
+    first = asyncio.create_task(memory.get_observation_tree(bank_id, request_context=request_context))
+    second = asyncio.create_task(memory.get_observation_tree(bank_id, request_context=request_context))
+    await asyncio.to_thread(started.wait, 5)
+    first.cancel()  # what a client disconnect does to the request's task
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert await asyncio.to_thread(stopped.wait, 5), "the abandoned build kept running"
+    stopped.clear()
+    second.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await second
+    assert most == 1

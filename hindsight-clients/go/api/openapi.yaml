@@ -7,7 +7,7 @@ info:
     name: Apache 2.0
     url: https://www.apache.org/licenses/LICENSE-2.0.html
   title: Hindsight HTTP API
-  version: 1.3.0
+  version: 1.3.1
 servers:
 - url: /
 paths:
@@ -546,6 +546,94 @@ paths:
       summary: List documents
       tags:
       - Knowledge Banks
+  /v1/default/knowledge-banks/{bank_id}/documents/{document_id}/file:
+    get:
+      operationId: get_knowledge_document_file
+      parameters:
+      - explode: false
+        in: path
+        name: bank_id
+        required: true
+        schema:
+          title: Bank Id
+          type: string
+        style: simple
+      - explode: false
+        in: path
+        name: document_id
+        required: true
+        schema:
+          title: Document Id
+          type: string
+        style: simple
+      - explode: false
+        in: header
+        name: authorization
+        required: false
+        schema:
+          nullable: true
+          type: string
+        style: simple
+      responses:
+        "200":
+          description: Successful Response
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Download a document's original file
+      tags:
+      - Knowledge Banks
+  /v1/default/knowledge-banks/{bank_id}/documents/{document_id}/passages/{index}/media:
+    get:
+      operationId: get_knowledge_passage_media
+      parameters:
+      - explode: false
+        in: path
+        name: bank_id
+        required: true
+        schema:
+          title: Bank Id
+          type: string
+        style: simple
+      - explode: false
+        in: path
+        name: document_id
+        required: true
+        schema:
+          title: Document Id
+          type: string
+        style: simple
+      - explode: false
+        in: path
+        name: index
+        required: true
+        schema:
+          title: Index
+          type: integer
+        style: simple
+      - explode: false
+        in: header
+        name: authorization
+        required: false
+        schema:
+          nullable: true
+          type: string
+        style: simple
+      responses:
+        "200":
+          description: Successful Response
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: "Stream a passage's media (page image, image, audio or video window)"
+      tags:
+      - Knowledge Banks
   /v1/default/knowledge-banks/{bank_id}/documents/{document_id}:
     delete:
       operationId: delete_knowledge_document
@@ -978,94 +1066,6 @@ paths:
           description: Validation Error
       summary: "List a knowledge bank's document tags, with how many documents carry\
         \ each"
-      tags:
-      - Knowledge Banks
-  /v1/default/knowledge-banks/{bank_id}/documents/{document_id}/file:
-    get:
-      operationId: get_knowledge_document_file
-      parameters:
-      - explode: false
-        in: path
-        name: bank_id
-        required: true
-        schema:
-          title: Bank Id
-          type: string
-        style: simple
-      - explode: false
-        in: path
-        name: document_id
-        required: true
-        schema:
-          title: Document Id
-          type: string
-        style: simple
-      - explode: false
-        in: header
-        name: authorization
-        required: false
-        schema:
-          nullable: true
-          type: string
-        style: simple
-      responses:
-        "200":
-          description: Successful Response
-        "422":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
-          description: Validation Error
-      summary: Download a document's original file
-      tags:
-      - Knowledge Banks
-  /v1/default/knowledge-banks/{bank_id}/documents/{document_id}/passages/{index}/media:
-    get:
-      operationId: get_knowledge_passage_media
-      parameters:
-      - explode: false
-        in: path
-        name: bank_id
-        required: true
-        schema:
-          title: Bank Id
-          type: string
-        style: simple
-      - explode: false
-        in: path
-        name: document_id
-        required: true
-        schema:
-          title: Document Id
-          type: string
-        style: simple
-      - explode: false
-        in: path
-        name: index
-        required: true
-        schema:
-          title: Index
-          type: integer
-        style: simple
-      - explode: false
-        in: header
-        name: authorization
-        required: false
-        schema:
-          nullable: true
-          type: string
-        style: simple
-      responses:
-        "200":
-          description: Successful Response
-        "422":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
-          description: Validation Error
-      summary: "Stream a passage's media (page image, image, audio or video window)"
       tags:
       - Knowledge Banks
   /v1/default/knowledge-banks/{bank_id}/search:
@@ -1613,7 +1613,8 @@ paths:
         "200":
           content:
             application/json:
-              schema: {}
+              schema:
+                $ref: '#/components/schemas/MemoryUnitResponse'
           description: Successful Response
         "422":
           content:
@@ -1665,7 +1666,8 @@ paths:
         "200":
           content:
             application/json:
-              schema: {}
+              schema:
+                $ref: '#/components/schemas/MemoryUnitResponse'
           description: Successful Response
         "422":
           content:
@@ -7571,6 +7573,29 @@ paths:
           nullable: true
           type: string
         style: form
+      - description: "Filter to calls made by a background operation (and, for a batch,\
+          \ its sub-batches). Calls traced before operation stamping existed carry\
+          \ no operation id."
+        explode: true
+        in: query
+        name: operation_id
+        required: false
+        schema:
+          nullable: true
+          type: string
+        style: form
+      - description: "Filter to calls made inside a distributed (OpenTelemetry) trace,\
+          \ by its 32-character hex trace id, e.g. the trace id of a W3C traceparent\
+          \ the request carried. Recorded on calls made while a valid trace context\
+          \ was active, sampled or not."
+        explode: true
+        in: query
+        name: otel_trace_id
+        required: false
+        schema:
+          nullable: true
+          type: string
+        style: form
       - description: Paginate by operation run (trace) instead of by call; returns
           whole runs
         explode: true
@@ -8949,6 +8974,14 @@ components:
     ChunkAttachment:
       description: "An attachment referenced by retained text, and where to fetch\
         \ it."
+      example:
+        filename: filename
+        media_type: media_type
+        byte_size: 0
+        kind: kind
+        id: id
+        hash: hash
+        url: url
       properties:
         id:
           description: The id inside the text's placeholder; a prefix of the bytes'
@@ -12786,17 +12819,25 @@ components:
       - total
       title: LLMRequestListResponse
     LLMRequestSeriesSums:
-      description: Calls and tokens (total + reasoning) of one model or operation
-        within a time bucket.
+      description: "Calls, tokens (total + reasoning), failed calls and time in calls\
+        \ of one model or operation within a time bucket."
       example:
-        calls: 9
-        tokens: 3
+        duration_ms: 7
+        calls: 3
+        tokens: 2
+        errors: 4
       properties:
         calls:
           title: Calls
           type: integer
         tokens:
           title: Tokens
+          type: integer
+        errors:
+          nullable: true
+          type: integer
+        duration_ms:
+          nullable: true
           type: integer
       required:
       - calls
@@ -12805,11 +12846,14 @@ components:
     LLMRequestStatsBucket:
       description: A single time bucket in LLM request stats.
       example:
+        duration_ms: 9
         total: 6
         series:
           key:
-            calls: 9
-            tokens: 3
+            duration_ms: 7
+            calls: 3
+            tokens: 2
+            errors: 4
         statuses:
           key: 0
         tokens:
@@ -12832,6 +12876,9 @@ components:
           type: integer
         tokens:
           $ref: '#/components/schemas/LLMRequestTokenSums'
+        duration_ms:
+          nullable: true
+          type: integer
         series:
           additionalProperties:
             $ref: '#/components/schemas/LLMRequestSeriesSums'
@@ -12847,14 +12894,17 @@ components:
       example:
         period: period
         trunc: trunc
-        retention_days: 2
+        retention_days: 1
         bank_id: bank_id
         buckets:
-        - total: 6
+        - duration_ms: 9
+          total: 6
           series:
             key:
-              calls: 9
-              tokens: 3
+              duration_ms: 7
+              calls: 3
+              tokens: 2
+              errors: 4
           statuses:
             key: 0
           tokens:
@@ -12864,11 +12914,14 @@ components:
             total: 7
             cached: 5
           time: time
-        - total: 6
+        - duration_ms: 9
+          total: 6
           series:
             key:
-              calls: 9
-              tokens: 3
+              duration_ms: 7
+              calls: 3
+              tokens: 2
+              errors: 4
           statuses:
             key: 0
           tokens:
@@ -13745,6 +13798,215 @@ components:
       required:
       - id
       title: MemoryUnitListItem
+    MemoryUnitResponse:
+      description: |-
+        One memory unit, as GET and PATCH /memories/{memory_id} return it.
+
+        The routes answer with the store's dict as-is: they are served with
+        ``response_model_exclude_unset``, so a key the store did not emit (``history``,
+        ``source_memory_ids``, ``source_memories``, ``attachments``) stays absent rather than
+        turning into a null, and ``extra="allow"`` keeps any key not declared here.
+      example:
+        date: ""
+        consolidated_at: consolidated_at
+        occurred_start: occurred_start
+        metadata: "{}"
+        attachments:
+        - filename: filename
+          media_type: media_type
+          byte_size: 0
+          kind: kind
+          id: id
+          hash: hash
+          url: url
+        - filename: filename
+          media_type: media_type
+          byte_size: 0
+          kind: kind
+          id: id
+          hash: hash
+          url: url
+        consolidation_failed_at: consolidation_failed_at
+        observation_scopes: Observation_Scopes_1
+        invalidation_reason: invalidation_reason
+        history:
+        - ""
+        - ""
+        type: type
+        document_id: document_id
+        chunk_id: chunk_id
+        source_memory_ids:
+        - source_memory_ids
+        - source_memory_ids
+        tags:
+        - tags
+        - tags
+        source_memories:
+        - occurred_start: occurred_start
+          context: context
+          mentioned_at: mentioned_at
+          id: id
+          text: ""
+          type: type
+        - occurred_start: occurred_start
+          context: context
+          mentioned_at: mentioned_at
+          id: id
+          text: ""
+          type: type
+        entities:
+        - entities
+        - entities
+        invalidated_at: invalidated_at
+        context: ""
+        mentioned_at: mentioned_at
+        occurred_end: occurred_end
+        edited_at: edited_at
+        id: id
+        text: ""
+        state: valid
+      properties:
+        id:
+          description: Memory unit ID
+          title: Id
+          type: string
+        text:
+          default: ""
+          description: The fact text
+          title: Text
+          type: string
+        context:
+          default: ""
+          description: Context the memory was captured in
+          title: Context
+          type: string
+        date:
+          default: ""
+          description: "Event date (ISO 8601), empty when unknown"
+          title: Date
+          type: string
+        type:
+          nullable: true
+          type: string
+        mentioned_at:
+          nullable: true
+          type: string
+        occurred_start:
+          nullable: true
+          type: string
+        occurred_end:
+          nullable: true
+          type: string
+        entities:
+          default: []
+          description: Canonical names of the entities the memory mentions
+          items:
+            nullable: true
+            type: string
+          type: array
+        document_id:
+          nullable: true
+          type: string
+        chunk_id:
+          nullable: true
+          type: string
+        tags:
+          default: []
+          description: Tags on this memory unit
+          items:
+            type: string
+          type: array
+        metadata:
+          additionalProperties: false
+          default: {}
+          description: Arbitrary metadata stored with the memory
+          title: Metadata
+          type: object
+        observation_scopes:
+          $ref: '#/components/schemas/Observation_Scopes_1'
+        state:
+          $ref: '#/components/schemas/MemoryUnitState'
+        invalidation_reason:
+          nullable: true
+          type: string
+        invalidated_at:
+          nullable: true
+          type: string
+        edited_at:
+          nullable: true
+          type: string
+        consolidated_at:
+          nullable: true
+          type: string
+        consolidation_failed_at:
+          nullable: true
+          type: string
+        history:
+          items: {}
+          nullable: true
+          type: array
+        source_memory_ids:
+          items:
+            type: string
+          nullable: true
+          type: array
+        source_memories:
+          items:
+            $ref: '#/components/schemas/MemoryUnitSourceMemory'
+          nullable: true
+          type: array
+        attachments:
+          items:
+            $ref: '#/components/schemas/ChunkAttachment'
+          nullable: true
+          type: array
+      required:
+      - id
+      title: MemoryUnitResponse
+    MemoryUnitSourceMemory:
+      description: "A source fact an observation was consolidated from, as the detail\
+        \ view shows it."
+      example:
+        occurred_start: occurred_start
+        context: context
+        mentioned_at: mentioned_at
+        id: id
+        text: ""
+        type: type
+      properties:
+        id:
+          description: Source memory unit ID
+          title: Id
+          type: string
+        text:
+          default: ""
+          description: The source fact text
+          title: Text
+          type: string
+        type:
+          nullable: true
+          type: string
+        context:
+          nullable: true
+          type: string
+        occurred_start:
+          nullable: true
+          type: string
+        mentioned_at:
+          nullable: true
+          type: string
+      required:
+      - id
+      title: MemoryUnitSourceMemory
+    MemoryUnitState:
+      description: |-
+        Curation state of a memory unit. A named enum, not a Literal, so generated clients
+        don't name it after the field (see ``ObservationTreeFileKind``).
+      enum:
+      - valid
+      - invalidated
+      title: MemoryUnitState
+      type: string
     MentalModelDeltaOperations:
       description: Structured operations a delta refresh emitted against the existing
         document.
@@ -15125,6 +15387,12 @@ components:
         updated_at:
           nullable: true
           type: string
+        started_at:
+          nullable: true
+          type: string
+        completed_at:
+          nullable: true
+          type: string
         status:
           title: Status
           type: string
@@ -15154,6 +15422,7 @@ components:
         created_at: 2024-01-15T10:30:00Z
         operation_id: 550e8400-e29b-41d4-a716-446655440000
         operation_type: refresh_mental_model
+        started_at: 2024-01-15T10:30:05Z
         status: completed
         updated_at: 2024-01-15T10:31:30Z
       properties:
@@ -15186,6 +15455,9 @@ components:
           nullable: true
           type: string
         updated_at:
+          nullable: true
+          type: string
+        started_at:
           nullable: true
           type: string
         completed_at:
@@ -17915,6 +18187,17 @@ components:
         \ applies ('combined' unless configured)."
       nullable: true
       title: ObservationScopes
+    Observation_Scopes_1:
+      anyOf:
+      - type: string
+      - items:
+          items:
+            type: string
+          type: array
+        type: array
+      description: Observation scopes the memory was retained with
+      nullable: true
+      title: Observation Scopes
     MentalModelRefreshScope_tag_groups_inner:
       anyOf:
       - $ref: '#/components/schemas/TagGroupLeaf'

@@ -405,6 +405,23 @@ jobs:
         .venv-smoke/bin/python -m compileall -q hindsight_api
         .venv-smoke/bin/python -c "import hindsight_api, hindsight_api.main, hindsight_api.config; from hindsight_api.engine import memory_engine, llm_wrapper; print('import OK')"
 
+    # uv.lock pins openai 2.x for the test suite, but `openai>=1.66` lets users
+    # install 3.x, which runs on httpx2 and rejected the httpx.Timeout we handed it,
+    # so the server failed at startup (#7065). Build both OpenAI clients on 3.x here.
+    - name: Build the OpenAI clients with openai 3.x on Python ${{ matrix.python-version }}
+      working-directory: ./hindsight-api-slim
+      run: |
+        VIRTUAL_ENV=.venv-smoke uv pip install 'openai>=3'
+        .venv-smoke/bin/python - <<'EOF'
+        import openai
+        from hindsight_api.engine.providers.openai_compatible_llm import OpenAICompatibleLLM
+        from hindsight_api.engine.providers.openai_responses_llm import OpenAIResponsesLLM
+
+        OpenAICompatibleLLM(provider="openai", api_key="k", base_url="", model="m", timeout=150.0)
+        OpenAIResponsesLLM(provider="openai-responses", api_key="k", base_url="", model="m", timeout=150.0)
+        print(f"openai {openai.__version__}: clients built OK")
+        EOF
+
     # Each interpreter resolves its own PyAV major (3.11 gets 18; 19 needs 3.12),
     # and 19 broke every audio/video ingest while the test suite, on 3.11, stayed
     # green (#6921). Open a WAV with the PyAV this interpreter installs.
@@ -1407,12 +1424,23 @@ jobs:
     - name: Install dependencies
       run: npm ci --workspace=hindsight-docs
 
-    # Include the unreleased docs/ tree too: without it CI only builds the released
-    # snapshots, and a broken page under docs/ would surface only at release time.
+    # Exit 13 is Node saying the build's top-level await never settled: the
+    # Rspack compiler dropped its callback a few seconds in, printing nothing
+    # (#7078). It is not our pages, and a rerun passes, so say what happened and
+    # build once more. Any other failure fails right away.
     - name: Build docs
-      run: npm run build --workspace=hindsight-docs
+      run: |
+        npm run build --workspace=hindsight-docs && exit 0 || code=$?
+        [ "$code" -eq 13 ] || exit "$code"
+        echo "::warning::Docusaurus build exited 13 with no error (the bundler never answered, #7078); building once more"
+        npm run build --workspace=hindsight-docs
       env:
+        # Include the unreleased docs/ tree too: without it CI only builds the released
+        # snapshots, and a broken page under docs/ would surface only at release time.
         INCLUDE_CURRENT_VERSION: 'true'
+        # Rspack's experimental disk cache starts cold here and is thrown away
+        # with the runner, so it saves nothing; off, it is one suspect less for #7078.
+        DOCUSAURUS_NO_PERSISTENT_CACHE: 'true'
 
   test-rust-cli:
     needs: [detect-changes]
@@ -1430,7 +1458,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -1797,7 +1826,8 @@ jobs:
         HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
         HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
         # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-        HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+        # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+        HINDSIGHT_API_LLM_MAX_RETRIES: "14"
         HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
         HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
         HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -1848,7 +1878,8 @@ jobs:
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_VERTEXAI_SERVICE_ACCOUNT_KEY: /tmp/gcp-credentials.json
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -1981,7 +2012,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       # json_object mode makes Gemma open with an empty key ({"": "", "facts": []})
       # about 1 time in 3; schema-in-prompt only was 20/20 on the temporal test.
@@ -2182,7 +2214,8 @@ jobs:
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_VERTEXAI_SERVICE_ACCOUNT_KEY: /tmp/gcp-credentials.json
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -2328,7 +2361,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -2455,7 +2489,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -2600,7 +2635,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -2796,7 +2832,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -2992,7 +3029,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -3204,7 +3242,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -3335,7 +3374,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -3440,7 +3480,8 @@ jobs:
 
     - name: Run Go client tests
       working-directory: ./hindsight-clients/go
-      run: go test -v -tags=integration
+      # go test's default 10m cap is shorter than a busy shared LLM's retries can run (#7114).
+      run: go test -v -tags=integration -timeout 25m
 
     - name: Show API server logs
       if: always()
@@ -3465,7 +3506,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -3610,7 +3652,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -4483,6 +4526,11 @@ jobs:
       needs.detect-changes.outputs.ci == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # uv.lock pins 1.x; the oldest supported (1.71.0) and 2.x are overlaid on top of it.
+        pydantic-ai: ["locked", "pydantic-ai-slim==1.71.0", "pydantic-ai-slim>=2,<3"]
 
     steps:
     - uses: actions/checkout@v6
@@ -4510,7 +4558,14 @@ jobs:
 
     - name: Run tests
       working-directory: ./hindsight-integrations/pydantic-ai
-      run: uv run pytest tests -v
+      env:
+        PYDANTIC_AI: ${{ matrix.pydantic-ai }}
+      run: |
+        if [ "$PYDANTIC_AI" = "locked" ]; then
+          uv run pytest tests -v
+        else
+          uv run --with "$PYDANTIC_AI" pytest tests -v
+        fi
 
   test-hermes-integration:
     needs: [detect-changes]
@@ -4869,7 +4924,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -4990,7 +5046,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -5066,7 +5123,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -5127,10 +5185,10 @@ jobs:
       run: uv run pytest tests/ -v
 
     # Smoke test's retain/recall commands delegate to the Rust hindsight CLI.
-    # On POSIX, hindsight-embed auto-installs the CLI via curl|bash; on
-    # Windows that installer isn't available (and `bash` on windows-latest
-    # routes to WSL which isn't provisioned). Build the CLI from source and
-    # drop it into ~/.local/bin where find_cli_binary() looks first.
+    # hindsight-embed would download the released .exe (the pytest step above
+    # checks that path for real, #6532), but the smoke test must run the CLI
+    # built from this commit. Build it and drop it into ~/.local/bin where
+    # find_cli_binary() looks first.
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
 
@@ -5317,7 +5375,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -5426,7 +5485,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -5588,7 +5648,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai

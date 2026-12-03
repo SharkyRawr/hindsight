@@ -27,7 +27,7 @@ from hindsight_api.engine.llm_interface import (
     ProviderRateLimitResetError,
 )
 from hindsight_api.engine.llm_trace import LLMResponseUsage, stash_response_usage
-from hindsight_api.engine.llm_wrapper import parse_llm_json
+from hindsight_api.engine.llm_wrapper import parse_llm_json, validate_reply
 from hindsight_api.engine.providers.openai_compatible_llm import _strip_code_fences, record_retried_attempt
 from hindsight_api.engine.response_models import TokenUsage
 from hindsight_api.engine.structured_output import provider_json_schema
@@ -289,7 +289,7 @@ class ClaudeCodeLLM(LLMInterface):
                 "Claude Code provider runs automated model calls on your Claude subscription, which may "
                 "conflict with Anthropic's terms. Read the notice before using it beyond personal local "
                 "development, and prefer the 'anthropic' provider with an API key for servers: "
-                "https://hindsight.vectorize.io/developer/models#claude-code-setup-claude-promax"
+                "https://hindsight.ai/oss/developer/models#claude-code-setup-claude-promax"
             )
         except Exception as e:
             raise RuntimeError(
@@ -420,7 +420,7 @@ class ClaudeCodeLLM(LLMInterface):
         if response_format is not None and hasattr(response_format, "model_json_schema"):
             schema = provider_json_schema(response_format)
             schema_instruction = (
-                f"\n\nYou must respond with valid JSON matching this schema:\n{json.dumps(schema, indent=2, ensure_ascii=False)}\n\n"
+                f"\n\nYou must respond with valid JSON matching this schema:\n{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}\n\n"
                 "Respond with ONLY the JSON, no markdown formatting."
             )
             user_content += schema_instruction
@@ -521,7 +521,7 @@ class ClaudeCodeLLM(LLMInterface):
                     if skip_validation:
                         result = json_data
                     else:
-                        result = response_format.model_validate(json_data)
+                        result = validate_reply(response_format, json_data)
                 else:
                     result = full_text
 

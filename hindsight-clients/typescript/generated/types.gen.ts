@@ -4280,7 +4280,7 @@ export type LlmRequestListResponse = {
 /**
  * LLMRequestSeriesSums
  *
- * Calls and tokens (total + reasoning) of one model or operation within a time bucket.
+ * Calls, tokens (total + reasoning), failed calls and time in calls of one model or operation within a time bucket.
  */
 export type LlmRequestSeriesSums = {
   /**
@@ -4291,6 +4291,14 @@ export type LlmRequestSeriesSums = {
    * Tokens
    */
   tokens: number;
+  /**
+   * Errors
+   */
+  errors?: number | null;
+  /**
+   * Duration Ms
+   */
+  duration_ms?: number | null;
 };
 
 /**
@@ -4314,6 +4322,10 @@ export type LlmRequestStatsBucket = {
    */
   total: number;
   tokens: LlmRequestTokenSums;
+  /**
+   * Duration Ms
+   */
+  duration_ms?: number | null;
   /**
    * Series
    */
@@ -5200,6 +5212,217 @@ export type MemoryUnitListItem = {
    */
   source_memory_ids?: Array<string>;
 };
+
+/**
+ * MemoryUnitResponse
+ *
+ * One memory unit, as GET and PATCH /memories/{memory_id} return it.
+ *
+ * The routes answer with the store's dict as-is: they are served with
+ * ``response_model_exclude_unset``, so a key the store did not emit (``history``,
+ * ``source_memory_ids``, ``source_memories``, ``attachments``) stays absent rather than
+ * turning into a null, and ``extra="allow"`` keeps any key not declared here.
+ */
+export type MemoryUnitResponse = {
+  /**
+   * Id
+   *
+   * Memory unit ID
+   */
+  id: string;
+  /**
+   * Text
+   *
+   * The fact text
+   */
+  text?: string;
+  /**
+   * Context
+   *
+   * Context the memory was captured in
+   */
+  context?: string;
+  /**
+   * Date
+   *
+   * Event date (ISO 8601), empty when unknown
+   */
+  date?: string;
+  /**
+   * Type
+   *
+   * Fact type: world, experience or observation
+   */
+  type?: string | null;
+  /**
+   * Mentioned At
+   *
+   * When the memory was mentioned (ISO 8601)
+   */
+  mentioned_at?: string | null;
+  /**
+   * Occurred Start
+   *
+   * Start of the event interval (ISO 8601)
+   */
+  occurred_start?: string | null;
+  /**
+   * Occurred End
+   *
+   * End of the event interval (ISO 8601)
+   */
+  occurred_end?: string | null;
+  /**
+   * Entities
+   *
+   * Canonical names of the entities the memory mentions
+   */
+  entities?: Array<string>;
+  /**
+   * Document Id
+   *
+   * Source document ID
+   */
+  document_id?: string | null;
+  /**
+   * Chunk Id
+   *
+   * Source chunk ID
+   */
+  chunk_id?: string | null;
+  /**
+   * Tags
+   *
+   * Tags on this memory unit
+   */
+  tags?: Array<string>;
+  /**
+   * Metadata
+   *
+   * Arbitrary metadata stored with the memory
+   */
+  metadata?: {
+    [key: string]: unknown;
+  };
+  /**
+   * Observation Scopes
+   *
+   * Observation scopes the memory was retained with
+   */
+  observation_scopes?: string | Array<Array<string>> | null;
+  /**
+   * Curation state: 'valid' or 'invalidated'
+   */
+  state?: MemoryUnitState;
+  /**
+   * Invalidation Reason
+   *
+   * Why the fact was invalidated, if it was
+   */
+  invalidation_reason?: string | null;
+  /**
+   * Invalidated At
+   *
+   * When the fact was invalidated (ISO 8601)
+   */
+  invalidated_at?: string | null;
+  /**
+   * Edited At
+   *
+   * When the fact was last edited by hand (ISO 8601)
+   */
+  edited_at?: string | null;
+  /**
+   * Consolidated At
+   *
+   * When consolidation last succeeded (ISO 8601)
+   */
+  consolidated_at?: string | null;
+  /**
+   * Consolidation Failed At
+   *
+   * When consolidation last failed permanently (ISO 8601)
+   */
+  consolidation_failed_at?: string | null;
+  /**
+   * History
+   *
+   * Deprecated, always empty, observations only. Use GET /memories/{memory_id}/history.
+   *
+   * @deprecated
+   */
+  history?: Array<unknown> | null;
+  /**
+   * Source Memory Ids
+   *
+   * An observation's source facts. Absent for a source fact.
+   */
+  source_memory_ids?: Array<string> | null;
+  /**
+   * Source Memories
+   *
+   * An observation's source facts, resolved. Absent for a source fact.
+   */
+  source_memories?: Array<MemoryUnitSourceMemory> | null;
+  /**
+   * Attachments
+   *
+   * Attachments the memory came from. Omitted when there are none.
+   */
+  attachments?: Array<ChunkAttachment> | null;
+};
+
+/**
+ * MemoryUnitSourceMemory
+ *
+ * A source fact an observation was consolidated from, as the detail view shows it.
+ */
+export type MemoryUnitSourceMemory = {
+  /**
+   * Id
+   *
+   * Source memory unit ID
+   */
+  id: string;
+  /**
+   * Text
+   *
+   * The source fact text
+   */
+  text?: string;
+  /**
+   * Type
+   *
+   * Fact type of the source fact
+   */
+  type?: string | null;
+  /**
+   * Context
+   *
+   * Context the source fact was captured in
+   */
+  context?: string | null;
+  /**
+   * Occurred Start
+   *
+   * Start of the event interval (ISO 8601)
+   */
+  occurred_start?: string | null;
+  /**
+   * Mentioned At
+   *
+   * When the source fact was mentioned (ISO 8601)
+   */
+  mentioned_at?: string | null;
+};
+
+/**
+ * MemoryUnitState
+ *
+ * Curation state of a memory unit. A named enum, not a Literal, so generated clients
+ * don't name it after the field (see ``ObservationTreeFileKind``).
+ */
+export type MemoryUnitState = "valid" | "invalidated";
 
 /**
  * MentalModelDeltaOperations
@@ -6414,6 +6637,18 @@ export type OperationResponse = {
    */
   updated_at?: string | null;
   /**
+   * Started At
+   *
+   * When a worker picked the operation up for its current or last attempt. A retry or a deferral clears it, so it describes the last attempt, not the first. Null while the operation waits in the queue. Null for a parent batch operation in this list: a worker runs its sub-batches, never the parent itself; the single-operation read derives it from them.
+   */
+  started_at?: string | null;
+  /**
+   * Completed At
+   *
+   * When the operation ended: set when it completes, fails or is cancelled. Null while it runs.
+   */
+  completed_at?: string | null;
+  /**
    * Status
    */
   status: string;
@@ -6483,6 +6718,12 @@ export type OperationStatusResponse = {
    * Updated At
    */
   updated_at?: string | null;
+  /**
+   * Started At
+   *
+   * When a worker picked the operation up for its current or last attempt. A retry or a deferral clears it, so it describes the last attempt, not the first. Null while the operation waits in the queue. For a parent batch operation, which a worker never runs itself, it is the earliest start among its sub-batches.
+   */
+  started_at?: string | null;
   /**
    * Completed At
    */
@@ -9236,6 +9477,88 @@ export type ListKnowledgeDocumentsResponses = {
 export type ListKnowledgeDocumentsResponse =
   ListKnowledgeDocumentsResponses[keyof ListKnowledgeDocumentsResponses];
 
+export type GetKnowledgeDocumentFileData = {
+  body?: never;
+  headers?: {
+    /**
+     * Authorization
+     */
+    authorization?: string | null;
+  };
+  path: {
+    /**
+     * Bank Id
+     */
+    bank_id: string;
+    /**
+     * Document Id
+     */
+    document_id: string;
+  };
+  query?: never;
+  url: "/v1/default/knowledge-banks/{bank_id}/documents/{document_id}/file";
+};
+
+export type GetKnowledgeDocumentFileErrors = {
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError;
+};
+
+export type GetKnowledgeDocumentFileError =
+  GetKnowledgeDocumentFileErrors[keyof GetKnowledgeDocumentFileErrors];
+
+export type GetKnowledgeDocumentFileResponses = {
+  /**
+   * Successful Response
+   */
+  200: unknown;
+};
+
+export type GetKnowledgePassageMediaData = {
+  body?: never;
+  headers?: {
+    /**
+     * Authorization
+     */
+    authorization?: string | null;
+  };
+  path: {
+    /**
+     * Bank Id
+     */
+    bank_id: string;
+    /**
+     * Document Id
+     */
+    document_id: string;
+    /**
+     * Index
+     */
+    index: number;
+  };
+  query?: never;
+  url: "/v1/default/knowledge-banks/{bank_id}/documents/{document_id}/passages/{index}/media";
+};
+
+export type GetKnowledgePassageMediaErrors = {
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError;
+};
+
+export type GetKnowledgePassageMediaError =
+  GetKnowledgePassageMediaErrors[keyof GetKnowledgePassageMediaErrors];
+
+export type GetKnowledgePassageMediaResponses = {
+  /**
+   * Successful Response
+   */
+  200: unknown;
+};
+
 export type DeleteKnowledgeDocumentData = {
   body?: never;
   headers?: {
@@ -9616,88 +9939,6 @@ export type ListKnowledgeBankTagsResponses = {
 
 export type ListKnowledgeBankTagsResponse =
   ListKnowledgeBankTagsResponses[keyof ListKnowledgeBankTagsResponses];
-
-export type GetKnowledgeDocumentFileData = {
-  body?: never;
-  headers?: {
-    /**
-     * Authorization
-     */
-    authorization?: string | null;
-  };
-  path: {
-    /**
-     * Bank Id
-     */
-    bank_id: string;
-    /**
-     * Document Id
-     */
-    document_id: string;
-  };
-  query?: never;
-  url: "/v1/default/knowledge-banks/{bank_id}/documents/{document_id}/file";
-};
-
-export type GetKnowledgeDocumentFileErrors = {
-  /**
-   * Validation Error
-   */
-  422: HttpValidationError;
-};
-
-export type GetKnowledgeDocumentFileError =
-  GetKnowledgeDocumentFileErrors[keyof GetKnowledgeDocumentFileErrors];
-
-export type GetKnowledgeDocumentFileResponses = {
-  /**
-   * Successful Response
-   */
-  200: unknown;
-};
-
-export type GetKnowledgePassageMediaData = {
-  body?: never;
-  headers?: {
-    /**
-     * Authorization
-     */
-    authorization?: string | null;
-  };
-  path: {
-    /**
-     * Bank Id
-     */
-    bank_id: string;
-    /**
-     * Document Id
-     */
-    document_id: string;
-    /**
-     * Index
-     */
-    index: number;
-  };
-  query?: never;
-  url: "/v1/default/knowledge-banks/{bank_id}/documents/{document_id}/passages/{index}/media";
-};
-
-export type GetKnowledgePassageMediaErrors = {
-  /**
-   * Validation Error
-   */
-  422: HttpValidationError;
-};
-
-export type GetKnowledgePassageMediaError =
-  GetKnowledgePassageMediaErrors[keyof GetKnowledgePassageMediaErrors];
-
-export type GetKnowledgePassageMediaResponses = {
-  /**
-   * Successful Response
-   */
-  200: unknown;
-};
 
 export type SearchKnowledgeBankData = {
   body: KnowledgeSearchRequest;
@@ -10101,8 +10342,10 @@ export type GetMemoryResponses = {
   /**
    * Successful Response
    */
-  200: unknown;
+  200: MemoryUnitResponse;
 };
+
+export type GetMemoryResponse = GetMemoryResponses[keyof GetMemoryResponses];
 
 export type UpdateMemoryData = {
   body: UpdateMemoryRequest;
@@ -10139,8 +10382,10 @@ export type UpdateMemoryResponses = {
   /**
    * Successful Response
    */
-  200: unknown;
+  200: MemoryUnitResponse;
 };
+
+export type UpdateMemoryResponse = UpdateMemoryResponses[keyof UpdateMemoryResponses];
 
 export type GetObservationHistoryData = {
   body?: never;
@@ -14701,6 +14946,18 @@ export type ListLlmRequestsData = {
      * Filter to the operation run(s) that produced or consumed a given memory_unit
      */
     memory_id?: string | null;
+    /**
+     * Operation Id
+     *
+     * Filter to calls made by a background operation (and, for a batch, its sub-batches). Calls traced before operation stamping existed carry no operation id.
+     */
+    operation_id?: string | null;
+    /**
+     * Otel Trace Id
+     *
+     * Filter to calls made inside a distributed (OpenTelemetry) trace, by its 32-character hex trace id, e.g. the trace id of a W3C traceparent the request carried. Recorded on calls made while a valid trace context was active, sampled or not.
+     */
+    otel_trace_id?: string | null;
     /**
      * Group
      *

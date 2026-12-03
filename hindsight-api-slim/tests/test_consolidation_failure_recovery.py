@@ -7,14 +7,20 @@ and focus exclusively on the consolidation code paths.
 """
 
 import uuid
-from unittest.mock import MagicMock
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock, patch
 
 import pytest
 import pytest_asyncio
 
+from hindsight_api.config import _get_raw_config
+from hindsight_api.engine.consolidation import consolidator
 from hindsight_api.engine.consolidation.consolidator import run_consolidation_job
+from hindsight_api.engine.memories import get_memories
 from hindsight_api.engine.memory_engine import MemoryEngine
 from hindsight_api.engine.providers.mock_llm import MockLLM
+from hindsight_api.engine.schema import fq_table
 from hindsight_api.engine.task_backend import SyncTaskBackend
 from tests.consolidation_answers import fact_answer
 
@@ -391,6 +397,43 @@ class TestRecoverConsolidation:
         await memory_no_llm_verify.delete_bank(bank_id, request_context=request_context)
 
     @pytest.mark.asyncio
+    @pytest.mark.memory_backend_incompatible
+    async def test_recover_clears_failures_across_batches(
+        self, memory_no_llm_verify: MemoryEngine, request_context, monkeypatch
+    ):
+        """More failed rows than one update batch: every slice is cleared and the count is the
+        rows actually cleared, not a separate pre-count (#6020)."""
+        from hindsight_api.engine.memories.pg import engine_curation
+
+        monkeypatch.setattr(engine_curation, "REQUEUE_BATCH_SIZE", 2)
+        bank_id = f"test-recover-batches-{uuid.uuid4().hex[:8]}"
+        await memory_no_llm_verify.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+
+        async with memory_no_llm_verify._pool.acquire() as conn:
+            failed = await _insert_memories(conn, bank_id, [f"Grace ran race number {i}." for i in range(5)])
+            healthy = await _insert_memories(conn, bank_id, ["Grace likes tea."])
+            # Direct SQL forges the failed/consolidated markers: no public API sets them.
+            await conn.execute(
+                "UPDATE memory_units SET consolidation_failed_at = NOW() WHERE id = ANY($1::uuid[])", failed
+            )
+            await conn.execute("UPDATE memory_units SET consolidated_at = NOW() WHERE id = $1", healthy[0])
+
+        result = await memory_no_llm_verify.retry_failed_consolidation(bank_id, request_context=request_context)
+        assert result["retried_count"] == 5
+
+        rows = (
+            await memory_no_llm_verify.list_memory_units(
+                bank_id, fact_type="experience", limit=1000, request_context=request_context
+            )
+        )["items"]
+        by_id = {r["id"]: r for r in rows}
+        assert all(by_id[str(i)]["consolidation_failed_at"] is None for i in failed)
+        assert all(by_id[str(i)]["consolidated_at"] is None for i in failed)
+        assert by_id[str(healthy[0])]["consolidated_at"] is not None, "a healthy row must not be requeued"
+
+        await memory_no_llm_verify.delete_bank(bank_id, request_context=request_context)
+
+    @pytest.mark.asyncio
     async def test_recover_returns_zero_when_none_failed(self, memory_no_llm_verify: MemoryEngine, request_context):
         """retry_failed_consolidation returns 0 when no memories have failed."""
         bank_id = f"test-recover-zero-{uuid.uuid4().hex[:8]}"
@@ -469,5 +512,207 @@ class TestRecoverConsolidation:
         assert response.status_code == 200
         body = response.json()
         assert body["retried_count"] == 2
+
+        await memory_no_llm_verify.delete_bank(bank_id, request_context=request_context)
+
+
+class _ProviderStatusError(Exception):
+    """A provider error carrying an HTTP status, the way the openai/anthropic SDKs expose it."""
+
+    def __init__(self, status_code: int):
+        super().__init__(f"provider returned {status_code}")
+        self.status_code = status_code
+
+
+def _make_raising_mock_llm(errors: list[Exception | None]) -> MockLLM:
+    """A MockLLM whose Nth consolidation call raises ``errors[N]`` (``None`` = answer); the last
+    entry repeats for every call after the list ends."""
+    mock_llm = MockLLM(provider="mock", api_key="", base_url="", model="mock-model")
+    calls = 0
+
+    def callback(messages, scope):
+        nonlocal calls
+        if scope == "consolidation":
+            error = errors[min(calls, len(errors) - 1)]
+            calls += 1
+            if error is not None:
+                raise error
+        return fact_answer()
+
+    mock_llm.set_response_callback(callback)
+    return mock_llm
+
+
+async def _unit_rows(memory: MemoryEngine, bank_id: str, request_context) -> dict[str, dict]:
+    items = (
+        await memory.list_memory_units(bank_id, fact_type="experience", limit=1000, request_context=request_context)
+    )["items"]
+    return {str(r["id"]): r for r in items}
+
+
+class TestProviderOutageDefers:
+    """A provider outage retries the operation later; it never dead-letters facts (#7025)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [
+            _ProviderStatusError(503),
+            TimeoutError("read timed out"),
+            _ProviderStatusError(429),
+            _ProviderStatusError(402),
+        ],
+        ids=["5xx", "timeout", "429-without-reset", "402-out-of-credit"],
+    )
+    async def test_outage_raises_and_leaves_facts_pending(
+        self, memory_no_llm_verify: MemoryEngine, request_context, error
+    ):
+        bank_id = f"test-outage-{uuid.uuid4().hex[:8]}"
+        await memory_no_llm_verify.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+        async with memory_no_llm_verify._pool.acquire() as conn:
+            await _insert_memories(conn, bank_id, ["Gina runs a bakery.", "Gina opens at 6am."])
+        _inject_mock_llm(memory_no_llm_verify, _make_raising_mock_llm([error]))
+
+        # Raised, so the worker's consolidation retry (RetryTaskAt with capped backoff, covered by
+        # test_consolidation_retry_dedup_by_bank) reschedules the operation.
+        with pytest.raises(type(error)):
+            await run_consolidation_job(
+                memory_engine=memory_no_llm_verify, bank_id=bank_id, request_context=request_context
+            )
+
+        rows = await _unit_rows(memory_no_llm_verify, bank_id, request_context)
+        assert len(rows) == 2
+        for row in rows.values():
+            assert row["consolidation_failed_at"] is None, "an outage must not dead-letter the fact"
+            assert row["consolidated_at"] is None, "the fact stays pending for the retried operation"
+
+        await memory_no_llm_verify.delete_bank(bank_id, request_context=request_context)
+
+    @pytest.mark.asyncio
+    async def test_bad_request_still_marks_the_fact_failed(self, memory_no_llm_verify: MemoryEngine, request_context):
+        """A 400 is about the request, not the moment: the fact fails alone and the run goes on."""
+        bank_id = f"test-badreq-{uuid.uuid4().hex[:8]}"
+        await memory_no_llm_verify.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+        async with memory_no_llm_verify._pool.acquire() as conn:
+            (mem_id,) = await _insert_memories(conn, bank_id, ["Hugo sails on weekends."])
+        _inject_mock_llm(memory_no_llm_verify, _make_raising_mock_llm([_ProviderStatusError(400)]))
+
+        result = await run_consolidation_job(
+            memory_engine=memory_no_llm_verify, bank_id=bank_id, request_context=request_context
+        )
+
+        assert result["memories_failed"] == 1
+        row = (await _unit_rows(memory_no_llm_verify, bank_id, request_context))[str(mem_id)]
+        assert row["consolidation_failed_at"] is not None
+
+        await memory_no_llm_verify.delete_bank(bank_id, request_context=request_context)
+
+    @pytest.mark.asyncio
+    async def test_outage_mid_run_keeps_what_already_committed(
+        self, memory_no_llm_verify: MemoryEngine, request_context
+    ):
+        """The pair fails and is split; the first half commits, then the outage hits the second.
+        The first fact stays consolidated, the second stays pending, and neither is failed."""
+        bank_id = f"test-outage-mid-{uuid.uuid4().hex[:8]}"
+        await memory_no_llm_verify.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+        async with memory_no_llm_verify._pool.acquire() as conn:
+            await _insert_memories(conn, bank_id, ["Iris plays the cello.", "Iris joined an orchestra."])
+        outage = _ProviderStatusError(503)
+        # Three failed attempts on the pair, an answer for the first half, then the outage.
+        _inject_mock_llm(memory_no_llm_verify, _make_raising_mock_llm([outage, outage, outage, None, outage]))
+
+        with pytest.raises(_ProviderStatusError):
+            await run_consolidation_job(
+                memory_engine=memory_no_llm_verify, bank_id=bank_id, request_context=request_context
+            )
+
+        rows = list((await _unit_rows(memory_no_llm_verify, bank_id, request_context)).values())
+        assert sum(r["consolidated_at"] is not None for r in rows) == 1
+        assert sum(r["consolidated_at"] is None for r in rows) == 1
+        assert all(r["consolidation_failed_at"] is None for r in rows)
+
+        await memory_no_llm_verify.delete_bank(bank_id, request_context=request_context)
+
+    @pytest.mark.asyncio
+    async def test_a_fact_that_always_fails_on_an_outage_gives_up_after_the_bound(
+        self, memory_no_llm_verify: MemoryEngine, request_context
+    ):
+        """The outage retry is bounded per fact: one the provider errors on every time is marked
+        failed after ``consolidation_max_outage_retries`` runs, instead of holding the bank back
+        forever. Recover clears the count, so a recovered fact gets the full bound again."""
+        bank_id = f"test-outage-bound-{uuid.uuid4().hex[:8]}"
+        await memory_no_llm_verify.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+        async with memory_no_llm_verify._pool.acquire() as conn:
+            (mem_id,) = await _insert_memories(conn, bank_id, ["Jade fixes bikes."])
+        _inject_mock_llm(memory_no_llm_verify, _make_raising_mock_llm([_ProviderStatusError(503)]))
+        raw = _get_raw_config()
+        bounded = replace(raw, consolidation_max_outage_retries=2, consolidation_max_attempts=1)
+
+        async def run():
+            with (
+                patch.object(memory_no_llm_verify._config_resolver, "resolve_full_config", return_value=bounded),
+                # Count every run: the real interval (30 min) is covered by the test below.
+                patch.object(consolidator, "_OUTAGE_COUNT_INTERVAL", timedelta(0)),
+            ):
+                return await run_consolidation_job(
+                    memory_engine=memory_no_llm_verify, bank_id=bank_id, request_context=request_context
+                )
+
+        async def row():
+            return (await _unit_rows(memory_no_llm_verify, bank_id, request_context))[str(mem_id)]
+
+        # Run 1 of 2: still an outage, the fact stays pending.
+        with pytest.raises(_ProviderStatusError):
+            await run()
+        assert (await row())["consolidation_failed_at"] is None
+
+        # Run 2 of 2: the bound is reached, the fact fails alone and the run completes.
+        result = await run()
+        assert result["memories_failed"] == 1
+        assert (await row())["consolidation_failed_at"] is not None
+
+        # Recover resets the count: the next outage defers again instead of failing at once.
+        await memory_no_llm_verify.retry_failed_consolidation(bank_id, request_context=request_context)
+        with pytest.raises(_ProviderStatusError):
+            await run()
+        assert (await row())["consolidation_failed_at"] is None
+
+        await memory_no_llm_verify.delete_bank(bank_id, request_context=request_context)
+
+
+class TestOutageCount:
+    """The per-fact outage count behind ``consolidation_max_outage_retries`` (store level)."""
+
+    @pytest.mark.asyncio
+    async def test_counts_at_most_once_per_interval_and_resets_when_the_fact_consolidates(
+        self, memory_no_llm_verify: MemoryEngine, request_context
+    ):
+        bank_id = f"test-outage-count-{uuid.uuid4().hex[:8]}"
+        await memory_no_llm_verify.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+        store = get_memories()
+        interval = timedelta(minutes=30)
+        t0 = datetime.now(UTC)
+        async with memory_no_llm_verify._pool.acquire() as conn:
+            (mem_id,) = await _insert_memories(conn, bank_id, ["Kai keeps bees."])
+
+            async def record(at: datetime) -> int:
+                return await store.record_consolidation_outage(
+                    conn=conn, fq_table=fq_table, bank_id=bank_id, unit_id=str(mem_id), now=at, min_interval=interval
+                )
+
+            # Quick retries at the start of an outage count once, not once each.
+            assert await record(t0) == 1
+            assert await record(t0 + timedelta(seconds=5)) == 1
+            assert await record(t0 + timedelta(minutes=10)) == 1
+            assert await record(t0 + timedelta(minutes=31)) == 2
+
+            # Consolidating, then being requeued, starts the count over.
+            await store.mark_consolidated(
+                conn=conn, fq_table=fq_table, bank_id=bank_id, unit_ids=[str(mem_id)], when=t0
+            )
+            await store.mark_consolidated(
+                conn=conn, fq_table=fq_table, bank_id=bank_id, unit_ids=[str(mem_id)], when=None
+            )
+            assert await record(t0 + timedelta(minutes=32)) == 1
 
         await memory_no_llm_verify.delete_bank(bank_id, request_context=request_context)

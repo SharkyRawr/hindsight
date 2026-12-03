@@ -18,6 +18,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -80,16 +81,23 @@ class APIServer:
         self.base_path = base_path
         self.port = port
         self.process = None
-        self.env = {**os.environ, **(env or {})}
+        # These servers share one embedded database of their own (they run one at a time).
+        # Without this they open the default pg0 instance, which in CI is the suite's main
+        # API server's database: the two then share one task queue, so a request here can
+        # sit behind that server's work, and this server's worker can claim its jobs.
+        self.env = {**os.environ, "HINDSIGHT_API_DATABASE_URL": "pg0://hindsight-it", **(env or {})}
         if base_path:
             self.env["HINDSIGHT_API_BASE_PATH"] = base_path
 
     def start(self):
         """Start the API server."""
+        # Run from outside the repo: the server loads the nearest .env above its working
+        # directory with override=True, so the repo-root .env CI writes (LLM_PROVIDER=openai)
+        # would silently replace the env passed here, e.g. LLM_PROVIDER=none (#7176).
         cmd = [
             "uv",
             "run",
-            "--directory",
+            "--project",
             str(API_PATH),
             "hindsight-api",
             "--host",
@@ -102,7 +110,7 @@ class APIServer:
         self.log_file = open(log_file, "w")
 
         self.process = subprocess.Popen(
-            cmd, env=self.env, stdout=self.log_file, stderr=subprocess.STDOUT
+            cmd, cwd=tempfile.gettempdir(), env=self.env, stdout=self.log_file, stderr=subprocess.STDOUT
         )
 
         # Wait for server to be ready
@@ -147,6 +155,10 @@ class APIServer:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.stop()
+        if exc_type is not None:
+            # The server's log is otherwise lost with the runner; a failed test should show why.
+            with open(self.log_file.name) as f:
+                print(f"API server log (port {self.port}), last 200 lines:\n" + "".join(f.readlines()[-200:]))
 
 
 class DockerComposeStack:
