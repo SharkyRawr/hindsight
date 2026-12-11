@@ -542,6 +542,25 @@ export function BankOperationsView({
   const selectedStartedAt = selectedRow?.started_at ?? selectedOperation?.started_at;
   const selectedEndedAt = selectedRow?.completed_at ?? selectedOperation?.completed_at;
 
+  // While the open operation is still pending or processing, re-read it on its own timer so the
+  // badge, progress and Cancel button follow it (#7107). Watching the polled list row is not
+  // enough: the list hides batch parents (`excludeParents`) and only holds the current page.
+  const selectedId = selectedOperation?.operation_id;
+  const selectedLive =
+    selectedOperation?.status === "pending" || selectedOperation?.status === "processing";
+  useEffect(() => {
+    if (!dialogOpen || !currentBank || !selectedId || !selectedLive) return;
+    const timer = setInterval(() => {
+      ops
+        .get(currentBank, selectedId, { includePayload: payloadLoadedFor === selectedId })
+        .then((details) =>
+          setSelectedOperation((cur) => (cur?.operation_id === selectedId ? details : cur))
+        )
+        .catch(() => {});
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [dialogOpen, currentBank, selectedId, selectedLive, ops, payloadLoadedFor]);
+
   const handleDeleteOperation = async (operationId: string) => {
     if (!currentBank) return;
 
@@ -1096,15 +1115,15 @@ export function BankOperationsView({
                       {/* Export archives are downloadable straight from the completed
                           operation — the stored file is proxied through the CP so the
                           browser gets an attachment. */}
-                      {selectedOperation.result_metadata?.download_url && (
+                      {selectedOperation.result_metadata?.storage_key && (
                         <Button
                           variant="outline"
                           size="sm"
                           className="text-xs"
                           onClick={() => {
                             const url = withBasePath(
-                              `/api/files/download?path=${encodeURIComponent(
-                                String(selectedOperation.result_metadata?.download_url)
+                              `/api/files/download?key=${encodeURIComponent(
+                                String(selectedOperation.result_metadata?.storage_key)
                               )}`
                             );
                             const a = document.createElement("a");

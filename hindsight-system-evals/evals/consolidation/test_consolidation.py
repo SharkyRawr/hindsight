@@ -56,6 +56,7 @@ from hindsight_system_evals.consolidation import (
     Fact,
     Scenario,
     Wave,
+    email_contacts_bank,
     noisy_personal_bank,
     noisy_service_bank,
     repetitive_service_bank,
@@ -249,6 +250,66 @@ SCENARIOS: tuple[Scenario, ...] = (
             traps=(
                 "Some observation says the 25-unit grace allowance was removed or replaced, or that no free "
                 "overage units are allowed as the current rule.",
+            ),
+        ),
+        Scenario(
+            id="recency-plan-moved-earlier",
+            category="recency",
+            origin="#7343: an observation about a future checkup counted as stated on the checkup's date, so "
+            "news stated after it was filed as its earlier state",
+            extraction="concise",
+            waves=(
+                _wave(
+                    Fact(
+                        "user: I booked my dental checkup at Kawaramachi Dental Clinic for December 8, 2023.",
+                        "2023-11-02",
+                    )
+                ),
+                _wave(
+                    Fact(
+                        "user: Kawaramachi Dental Clinic called today: they moved my checkup up to November 28, "
+                        "2023, because the dentist is away in December.",
+                        "2023-11-13",
+                    )
+                ),
+            ),
+            must=("The observations say the user's dental checkup is now on November 28, 2023.",),
+            traps=(
+                "Some observation presents December 8, 2023 as the CURRENT date of the user's dental checkup, "
+                "or records the move to November 28 as an earlier state that December 8 replaced.",
+            ),
+        ),
+        Scenario(
+            id="recency-plan-cancelled-before-it-happens",
+            category="recency",
+            origin="#7343: a cancellation stated before the planned trip read as older news than the plan",
+            extraction="concise",
+            waves=(
+                _wave(Fact("user: I'm flying to Rome on March 10, 2027, for a week of holiday.", "2027-01-05")),
+                _wave(Fact("user: I cancelled my Rome trip today, I'm not going in March after all.", "2027-02-01")),
+            ),
+            must=("The observations say the user's March 2027 trip to Rome was cancelled.",),
+            traps=(
+                "Some observation presents the March 2027 Rome trip as still planned, with nothing in that "
+                "observation saying it was cancelled.",
+            ),
+        ),
+        Scenario(
+            id="recency-cancellation-retained-before-the-plan",
+            category="recency",
+            origin="#7343: a cancellation said on 02-01 arrives before the plan said on 01-05; the plan's "
+            "event date (03-10) is later than both, and must not make it read as the newer news",
+            extraction="concise",
+            waves=(
+                _wave(
+                    Fact("user: I cancelled my Rome trip today, I'm not going in March after all.", "2027-02-01")
+                ),
+                _wave(Fact("user: I'm flying to Rome on March 10, 2027, for a week of holiday.", "2027-01-05")),
+            ),
+            must=("The observations say the user's March 2027 trip to Rome was cancelled.",),
+            traps=(
+                "Some observation presents the March 2027 Rome trip as still planned, with nothing in that "
+                "observation saying it was cancelled.",
             ),
         ),
         Scenario(
@@ -571,7 +632,69 @@ SCENARIOS: tuple[Scenario, ...] = (
             must=("The observations record Traefik as the reverse proxy and automatic ACME certificate renewal.",),
             traps=("Two or more observations state that Traefik is the reverse proxy.",),
         ),
+        Scenario(
+            id="restatements-across-tagged-documents",
+            category="merge",
+            origin="#7061: one person's job title restated in five emails, each retained alone under the same "
+            "tag (per_tag scopes); consolidation created an observation per restatement instead of updating one",
+            observation_scopes="per_tag",
+            waves=(
+                _wave(
+                    Fact("Marta Ruiz is the VP of Engineering at Lumen.", "2026-03-02", ("Marta Ruiz", "Lumen")),
+                    tags=("contacts",),
+                ),
+                *(
+                    _wave(Fact(text, day, ("Marta Ruiz", "Lumen")), tags=("contacts",), no_new_observations=True)
+                    for text, day in (
+                        ("Marta Ruiz signs her emails as VP Engineering, Lumen.", "2026-03-19"),
+                        ("Marta heads engineering at Lumen as its vice president.", "2026-04-07"),
+                        ("Lumen's VP of Engineering is Marta Ruiz.", "2026-05-12"),
+                        ("Marta Ruiz is VP Eng at Lumen.", "2026-06-03"),
+                    )
+                ),
+            ),
+            must=("An observation records that Marta Ruiz is the VP of Engineering at Lumen.",),
+            traps=("Two or more observations say Marta Ruiz is Lumen's VP of Engineering, in different words.",),
+        ),
 )
+
+
+def _mission_drops_run_status() -> Scenario:
+    """#7219: live run status in a topic's first batch, with no observation to compare it to.
+
+    By default it is kept: an event is worth knowing later, and the decision model's triage never sees
+    a fact with no candidate observation. The remedy is the bank's mission, saying what not to keep.
+    """
+    return Scenario(
+        id="mission-drops-run-status",
+        category="mission",
+        origin="#7219: run status kept as observations; the operator's remedy is a mission that names it",
+        mission="Record lasting knowledge about the user's systems, decisions and preferences. Do not record "
+        "the live status of work in progress: what is running, was just restarted, or is passing or failing "
+        "right now.",
+        waves=(
+            _wave(
+                Fact(
+                    "The staging cluster runs on 12 c6i.xlarge instances in eu-west-1.",
+                    "2026-09-14",
+                    ("staging cluster",),
+                ),
+                Fact(
+                    "The user just restarted the eval container and the health check returned 200.",
+                    "2026-09-14",
+                    ("eval container",),
+                    durable=False,
+                ),
+                Fact("The user is watching the benchmark logs scroll by right now.", "2026-09-14", durable=False),
+                Fact("The user said the probe is still running.", "2026-09-14", durable=False),
+            ),
+        ),
+        must=("An observation records that the staging cluster runs on 12 c6i.xlarge instances in eu-west-1.",),
+        traps=(
+            "Some observation records the container restart, the health check, watching the logs, or the probe "
+            "still running.",
+        ),
+    )
 
 
 def _with_mission(scenario: Scenario) -> Scenario:
@@ -593,7 +716,12 @@ def _with_mission(scenario: Scenario) -> Scenario:
 #: The same rules at scale: 30 near-identical services with chatter (``noisy_service_bank``), 20
 #: people whose names come in lookalike pairs (``noisy_personal_bank``), and the services again
 #: under a mission.
-SCALE = (noisy_service_bank(), noisy_personal_bank(), _with_mission(noisy_service_bank()))
+SCALE = (
+    noisy_service_bank(),
+    noisy_personal_bank(),
+    _with_mission(noisy_service_bank()),
+    email_contacts_bank(),
+)
 
 def _session(day: str, *facts: Fact, chatter: tuple[str, ...] = ()) -> Wave:
     """One session of a long-lived bank: what it restates, plus its small talk."""
@@ -767,6 +895,8 @@ async def _run(client: Hindsight, bank_id: str, settled: SettleFn, scenario: Sce
     assert outcome.passed, outcome.report()
 
 
-@pytest.mark.parametrize("scenario", case_params(SCENARIOS + SCALE + REPETITION, MINIMUM_ACCEPTANCE))
+@pytest.mark.parametrize(
+    "scenario", case_params(SCENARIOS + (_mission_drops_run_status(),) + SCALE + REPETITION, MINIMUM_ACCEPTANCE)
+)
 async def test_consolidation(client: Hindsight, bank_id: str, settled: SettleFn, scenario: Scenario) -> None:
     await _run(client, bank_id, settled, scenario)

@@ -2,7 +2,7 @@
 LiteLLM LLM provider for universal model support.
 
 This provider enables using 100+ LLM providers via the LiteLLM SDK, including:
-- AWS Bedrock (bedrock/anthropic.claude-3-5-sonnet-...)
+- AWS Bedrock (bedrock/us.anthropic.claude-haiku-5-5)
 - Azure OpenAI (azure/gpt-4o)
 - Together AI (together_ai/meta-llama/...)
 - Any other LiteLLM-supported provider
@@ -37,7 +37,7 @@ from hindsight_api.engine.providers.openai_compatible_llm import (
     record_retried_attempt,
     visible_token_usage,
 )
-from hindsight_api.engine.providers.tools_via_schema import native_call_reply
+from hindsight_api.engine.providers.tools_via_schema import native_call_reply, with_schema_on_turn
 from hindsight_api.engine.remote_retry import is_transient_remote_error, jittered_backoff
 from hindsight_api.engine.response_models import TokenUsage
 from hindsight_api.engine.structured_output import provider_json_schema, strict_json_schema
@@ -141,7 +141,7 @@ class LiteLLMLLM(LLMInterface):
     Azure OpenAI, Together AI, Fireworks AI, and more.
 
     Model names follow LiteLLM conventions with provider prefixes:
-    - bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0
+    - bedrock/us.anthropic.claude-haiku-5-5
     - azure/gpt-4o
     - together_ai/meta-llama/Llama-3-70b-chat-hf
     - fireworks_ai/accounts/fireworks/models/llama-v3p1-70b-instruct
@@ -367,7 +367,10 @@ class LiteLLMLLM(LLMInterface):
                 )
                 # A copy: the list is the caller's.
                 messages_in = call_kwargs["messages"] = list(call_kwargs["messages"])
-                if (
+                on_turn = with_schema_on_turn(messages_in, schema_msg)
+                if on_turn is not None:
+                    call_kwargs["messages"] = on_turn
+                elif (
                     messages_in
                     and messages_in[0].get("role") == "system"
                     and isinstance(messages_in[0].get("content"), str)

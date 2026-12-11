@@ -28,7 +28,10 @@ vi.mock("next-intl", () => ({
 const toastSuccess = vi.fn();
 const toastWarning = vi.fn();
 vi.mock("sonner", () => ({
-  toast: { success: (...a: unknown[]) => toastSuccess(...a), warning: (...a: unknown[]) => toastWarning(...a) },
+  toast: {
+    success: (...a: unknown[]) => toastSuccess(...a),
+    warning: (...a: unknown[]) => toastWarning(...a),
+  },
 }));
 
 const deleteBank = vi.fn();
@@ -44,7 +47,11 @@ vi.mock("@/lib/api", () => ({
 // when the server reports them on.
 let knowledgeBanks = false;
 vi.mock("@/lib/features-context", () => ({
-  useFeatures: () => ({ features: { knowledge_banks: knowledgeBanks }, loading: false, error: null }),
+  useFeatures: () => ({
+    features: { knowledge_banks: knowledgeBanks },
+    loading: false,
+    error: null,
+  }),
 }));
 
 const setCurrentBank = vi.fn();
@@ -169,7 +176,9 @@ describe("BanksOverview bulk delete", () => {
       ?.closest("button") as HTMLButtonElement;
     fireEvent.click(nextButton);
 
-    await waitFor(() => expect(listBanks).toHaveBeenCalledWith({ q: undefined, limit: 50, offset: 50 }));
+    await waitFor(() =>
+      expect(listBanks).toHaveBeenCalledWith({ q: undefined, limit: 50, offset: 50 })
+    );
     // A selection made on page 1 must not survive onto page 2 — those rows are no
     // longer on screen and would be deleted unseen.
     await waitFor(() => expect(screen.queryByText(/^selectedCount/)).toBeNull());
@@ -228,6 +237,22 @@ describe("BanksOverview bulk delete", () => {
       target: { value: "bulkDeleteConfirmWord" },
     });
     expect(action?.disabled).toBe(false);
+  });
+
+  it("keeps long bank ids inside the confirm dialog (#7289)", async () => {
+    const longId = `cm-rel-${"a".repeat(64)}`;
+    listBanks.mockResolvedValue({ banks: [bank(longId)], total: 1, limit: 50, offset: 0 });
+    render(<BanksOverview />);
+    fireEvent.click(await screen.findByLabelText("selectAll"));
+    fireEvent.click(screen.getByText("deleteSelected"));
+
+    const dialog = await screen.findByRole("alertdialog");
+    // The dialog's grid column must be allowed to shrink, or a one-line id widens it
+    // past the dialog edge and `truncate` never cuts it.
+    expect(dialog.className).toContain("grid-cols-[minmax(0,1fr)]");
+    const item = screen.getAllByText(longId).find((el) => el.tagName === "LI");
+    expect(item?.className).toContain("truncate");
+    expect(item?.getAttribute("title")).toBe(longId);
   });
 });
 
