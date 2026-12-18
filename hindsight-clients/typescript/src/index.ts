@@ -96,6 +96,8 @@ import type {
   MentalModelDryRunRefreshResult,
   UpdateDocumentRequest,
   UpdateDocumentResponse,
+  DeleteDocumentsRequest,
+  DeleteDocumentsResponse,
   VersionResponse,
 } from "../generated/types.gen";
 
@@ -684,6 +686,8 @@ export class HindsightClient {
       reflectSearchObservationsMaxTokens?: number;
       /** Whether search_observations attaches resolved entity names, which can be over half the tool payload. Omit to use the bank default (enabled). */
       reflectSearchObservationsIncludeEntities?: boolean;
+      /** Allow an empty answer: when memory holds nothing that answers the query, the response has an empty `text` and `abstained: true` instead of reflect searching on or failing. */
+      abstain?: boolean;
       /** Token budget for the mental models the agent's search_mental_models calls return in full (the best-ranked one is always in full; the rest that do not fit come back as a snippet). Omit to use the bank's reflect_default_options, then the shipped default. */
       reflectSearchMentalModelsMaxTokens?: number;
       /** If true, the response includes a 'based_on' field listing the memories, mental models, and directives used. */
@@ -724,6 +728,7 @@ export class HindsightClient {
             reflect_search_observations_max_tokens: options?.reflectSearchObservationsMaxTokens,
             reflect_search_observations_include_entities:
               options?.reflectSearchObservationsIncludeEntities,
+            abstain: options?.abstain,
             reflect_search_mental_models_max_tokens: options?.reflectSearchMentalModelsMaxTokens,
             include,
           },
@@ -975,6 +980,8 @@ export class HindsightClient {
       reflectMission?: string;
       retainMission?: string;
       retainExtractionMode?: string;
+      /** How retain cuts a document before extraction (experimental): 'fixed' or 'scan'. */
+      retainChunking?: string;
       retainCustomInstructions?: string;
       retainChunkSize?: number;
       retainStructuredChunkSize?: number;
@@ -1039,6 +1046,8 @@ export class HindsightClient {
       consolidationLlmParallelism?: number;
       /** Memories consolidated per round. */
       consolidationMaxMemoriesPerRound?: number;
+      /** Turn what agents say about session thoughts into rules that later sessions read. */
+      sessionLearnRules?: boolean;
       /** Max tokens for source facts across all observations in a pass. */
       consolidationSourceFactsMaxTokens?: number;
       /** Max tokens of source facts per observation in the prompt. */
@@ -1107,6 +1116,14 @@ export class HindsightClient {
       memoryDefense?: Record<string, unknown>;
       /** Write an audit log entry for each operation on this bank. */
       auditLogEnabled?: boolean;
+      /** New sessions are saved into their document (memories extracted). */
+      sessionDocument?: boolean;
+      /** New sessions are followed live and get thoughts back. */
+      sessionThoughts?: boolean;
+      /** New sessions delete their turns once saved into the document. */
+      sessionDropSavedTurns?: boolean;
+      /** New sessions make tool outputs searchable. */
+      sessionIndexToolOutput?: boolean;
       signal?: AbortSignal;
     }
   ): Promise<BankConfigResponse> {
@@ -1115,6 +1132,7 @@ export class HindsightClient {
     if (options.retainMission !== undefined) updates.retain_mission = options.retainMission;
     if (options.retainExtractionMode !== undefined)
       updates.retain_extraction_mode = options.retainExtractionMode;
+    if (options.retainChunking !== undefined) updates.retain_chunking = options.retainChunking;
     if (options.retainCustomInstructions !== undefined)
       updates.retain_custom_instructions = options.retainCustomInstructions;
     if (options.retainChunkSize !== undefined) updates.retain_chunk_size = options.retainChunkSize;
@@ -1169,6 +1187,8 @@ export class HindsightClient {
       updates.consolidation_llm_parallelism = options.consolidationLlmParallelism;
     if (options.consolidationMaxMemoriesPerRound !== undefined)
       updates.consolidation_max_memories_per_round = options.consolidationMaxMemoriesPerRound;
+    if (options.sessionLearnRules !== undefined)
+      updates.session_learn_rules = options.sessionLearnRules;
     if (options.consolidationSourceFactsMaxTokens !== undefined)
       updates.consolidation_source_facts_max_tokens = options.consolidationSourceFactsMaxTokens;
     if (options.consolidationSourceFactsMaxTokensPerObservation !== undefined)
@@ -1228,6 +1248,12 @@ export class HindsightClient {
       updates.llm_gemini_safety_settings = options.llmGeminiSafetySettings;
     if (options.memoryDefense !== undefined) updates.memory_defense = options.memoryDefense;
     if (options.auditLogEnabled !== undefined) updates.audit_log_enabled = options.auditLogEnabled;
+    if (options.sessionDocument !== undefined) updates.session_document = options.sessionDocument;
+    if (options.sessionThoughts !== undefined) updates.session_thoughts = options.sessionThoughts;
+    if (options.sessionDropSavedTurns !== undefined)
+      updates.session_drop_saved_turns = options.sessionDropSavedTurns;
+    if (options.sessionIndexToolOutput !== undefined)
+      updates.session_index_tool_output = options.sessionIndexToolOutput;
 
     const response = await sdk.updateBankConfig({
       client: this.client,
@@ -1731,7 +1757,12 @@ export class HindsightClient {
   async searchMentalModels(
     bankId: string,
     query: string,
-    options?: PageTagFilterOptions & { limit?: number; signal?: AbortSignal }
+    options?: PageTagFilterOptions & {
+      limit?: number;
+      /** Score floors: `semantic` (vector similarity, 0-1) and/or `keyword` (BM25), each pruning only its own search arm. */
+      minScores?: Pick<MinScores, "semantic" | "keyword">;
+      signal?: AbortSignal;
+    }
   ): Promise<MentalModelSearchResponse> {
     const response = await sdk.searchMentalModels({
       client: this.client,
@@ -1740,6 +1771,7 @@ export class HindsightClient {
         q: query,
         ...(options?.limit !== undefined ? { limit: options.limit } : {}),
         ...pageTagQuery(options),
+        ...(options?.minScores ? { min_scores: JSON.stringify(options.minScores) } : {}),
       },
       signal: options?.signal,
     });
@@ -1753,7 +1785,12 @@ export class HindsightClient {
   async searchPages(
     bankId: string,
     query: string,
-    options?: PageTagFilterOptions & { limit?: number; signal?: AbortSignal }
+    options?: PageTagFilterOptions & {
+      limit?: number;
+      /** Score floors: `semantic` (vector similarity, 0-1) and/or `keyword` (BM25), each pruning only its own search arm. */
+      minScores?: Pick<MinScores, "semantic" | "keyword">;
+      signal?: AbortSignal;
+    }
   ): Promise<PageSearchResponse> {
     const response = await sdk.searchPages({
       client: this.client,
@@ -1762,6 +1799,7 @@ export class HindsightClient {
         q: query,
         ...(options?.limit !== undefined ? { limit: options.limit } : {}),
         ...pageTagQuery(options),
+        ...(options?.minScores ? { min_scores: JSON.stringify(options.minScores) } : {}),
       },
       signal: options?.signal,
     });
@@ -2323,6 +2361,40 @@ export class HindsightClient {
   }
 
   /**
+   * Delete every document matching a filter (`documentIds`, `idPrefix`, `tags`, `metadata`;
+   * all given must match, at least one is required). With `dryRun` nothing changes and the
+   * response carries the counts; otherwise it carries the `operation_id` of the background delete.
+   */
+  async deleteDocuments(
+    bankId: string,
+    options: {
+      documentIds?: string[];
+      idPrefix?: string;
+      tags?: string[];
+      tagsMatch?: DeleteDocumentsRequest["tags_match"];
+      metadata?: Record<string, string>;
+      dryRun?: boolean;
+      signal?: AbortSignal;
+    }
+  ): Promise<DeleteDocumentsResponse> {
+    const response = await sdk.deleteDocuments({
+      client: this.client,
+      path: { bank_id: bankId },
+      body: {
+        document_ids: options.documentIds,
+        id_prefix: options.idPrefix,
+        tags: options.tags,
+        tags_match: options.tagsMatch,
+        metadata: options.metadata,
+        dry_run: options.dryRun,
+      },
+      signal: options.signal,
+    });
+
+    return this.validateResponse(response, "deleteDocuments");
+  }
+
+  /**
    * Update a document's mutable fields. `tags` replaces the whole set; `addTags` /
    * `removeTags` change only the tags they name (removals first) and can't be combined with it.
    */
@@ -2710,6 +2782,7 @@ export type {
   MentalModelTriggerInput,
   MentalModelDryRunRefreshResult,
   UpdateDocumentResponse,
+  DeleteDocumentsResponse,
   VersionResponse,
 };
 

@@ -255,6 +255,24 @@ async def test_structured_call_asks_for_the_schema_in_the_prompt(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_trailing_comma_is_repaired_without_a_retry(monkeypatch):
+    """#7231: a small slip is repaired and validated, not paid for with another session."""
+    provider, client = _provider(monkeypatch, [_assistant_event('{"answer": "captured",}'), _usage_event()])
+
+    result = (
+        await provider.call(
+            messages=[{"role": "user", "content": "Return an answer."}],
+            response_format=_StructuredAnswer,
+            max_retries=2,
+            initial_backoff=0,
+        )
+    ).content
+
+    assert result == _StructuredAnswer(answer="captured")
+    assert client.create_count == 1
+
+
+@pytest.mark.asyncio
 async def test_schema_format_reply_is_returned_as_the_dict(monkeypatch):
     """A tool turn's schema (``tools_via_schema.schema_format``) is asked for in the prompt."""
     tools = [
@@ -303,7 +321,7 @@ async def test_attempt_timeout_includes_runtime_startup(monkeypatch):
 
     class _SlowRuntime(_FakeRuntime):
         async def get_client(self):
-            await asyncio.sleep(1)
+            await asyncio.sleep(30)
             return self.client
 
     runtime = _SlowRuntime(client)
@@ -323,7 +341,10 @@ async def test_attempt_timeout_includes_runtime_startup(monkeypatch):
             max_retries=0,
         )
 
-    assert time.monotonic() - started < 0.2
+    # Startup takes 30s and the timeout is 0.01s. A loaded CI runner can stall the
+    # process for a second or more (#7406), so allow that; only a call that waited
+    # out the startup fails.
+    assert time.monotonic() - started < 10
 
 
 @pytest.mark.asyncio

@@ -9,6 +9,9 @@ import { type RawConfig, resolveConfig } from "./config";
 import type { HindsightClient } from "./hindsight";
 import { buildRetain, replayOrphanedSessions, runRetainHook } from "./retain-hook";
 import { HOOK_HARNESSES } from "../harness/hook-lifecycle";
+import { NOTE_LEAD } from "./live";
+import { notesKey, startSync } from "./live-entry";
+import { takePendingContext } from "./session-cache";
 import { fingerprintTurns, memoryCursorStore, type RetainCursorStore } from "./retain-cursor";
 import { readClaudeTranscript } from "./transcript";
 import { readCodexTranscript } from "./transcript-codex";
@@ -41,6 +44,14 @@ vi.mock("./config", async (importOriginal) => {
         ...(o?.harness ? rawConfig.harnesses?.[o.harness] : undefined),
       }),
   };
+});
+
+/** The session sync the Stop hook runs on Claude Code and Codex: what the server answers, per
+ *  test (null: no sessions, so the plugin writes back itself). */
+let syncAnswer: () => Promise<unknown> = async () => null;
+vi.mock("./live-entry", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./live-entry")>();
+  return { ...actual, syncHarnessSession: vi.fn(() => syncAnswer()), startSync: vi.fn() };
 });
 
 let root: string;
@@ -465,6 +476,77 @@ describe("buildRetain", () => {
     // Every append carried one segment's turns, never a whole file replayed on top of itself.
     for (const call of retain.mock.calls.filter((c) => c[5].updateMode === "append"))
       expect(call[0].split("\n")).toHaveLength(2);
+  });
+
+  it("appends after a reply the host wrote to the transcript only after the Stop hook ran (#7347)", async () => {
+    const line = (type: "user" | "assistant", content: string, timestamp: string) =>
+      JSON.stringify({ type, timestamp, message: { role: type, content } });
+    const lines = [line("user", "What is 2 + 2?", "2026-12-12T10:00:00.000Z")];
+    const retain = vi.fn().mockResolvedValue(undefined);
+    const args = {
+      harness: "claude-code",
+      sessionId: "sess-late-reply",
+      transcriptPath: file,
+      cursors: memoryCursorStore(),
+      client: { retain, bank: "test-bank", supportsAppendRetain: async () => true },
+    };
+
+    // Stop 1: the reply is only in the hook's payload, so buildRetain stamps it with its own clock.
+    writeFileSync(file, lines.join("\n"));
+    await buildRetain({ ...args, lastAssistantMessage: "4." });
+
+    // The host then writes the same reply under the time it was produced, and the session goes on.
+    lines.push(
+      line("assistant", "4.", "2026-12-12T10:00:02.000Z"),
+      line("user", "And 3 + 3?", "2026-12-12T10:01:00.000Z"),
+      line("assistant", "6.", "2026-12-12T10:01:02.000Z")
+    );
+    writeFileSync(file, lines.join("\n"));
+    await buildRetain({ ...args, lastAssistantMessage: "6." });
+
+    expect(retain).toHaveBeenCalledTimes(2);
+    const [content, , , , , options] = retain.mock.calls[1];
+    expect(options.updateMode).toBe("append");
+    expect(
+      content.split("\n").map((turn: string) => (JSON.parse(turn) as TransportTurn).content)
+    ).toEqual(["And 3 + 3?", "6."]);
+  });
+
+  it("appends only the new turns when the session moves to a new file after a late reply (#7347)", async () => {
+    const line = (type: "user" | "assistant", content: string, timestamp: string) =>
+      JSON.stringify({ type, timestamp, message: { role: type, content } });
+    const question = line("user", "What is 2 + 2?", "2026-12-12T10:00:00.000Z");
+    const retain = vi.fn().mockResolvedValue(undefined);
+    const args = {
+      harness: "claude-code",
+      sessionId: "sess-late-reply-new-file",
+      cursors: memoryCursorStore(),
+      client: { retain, bank: "test-bank", supportsAppendRetain: async () => true },
+    };
+
+    writeFileSync(file, question);
+    await buildRetain({ ...args, transcriptPath: file, lastAssistantMessage: "4." });
+
+    // The resumed session copies the earlier turns into its own file, the reply under the host's
+    // time. Read as a file of unknown turns, it would be appended whole, the first turns twice.
+    const resumed = join(root, "resumed.jsonl");
+    writeFileSync(
+      resumed,
+      [
+        question,
+        line("assistant", "4.", "2026-12-12T10:00:02.000Z"),
+        line("user", "And 3 + 3?", "2026-12-12T10:01:00.000Z"),
+        line("assistant", "6.", "2026-12-12T10:01:02.000Z"),
+      ].join("\n")
+    );
+    await buildRetain({ ...args, transcriptPath: resumed, lastAssistantMessage: "6." });
+
+    expect(retain).toHaveBeenCalledTimes(2);
+    const [content, , , , , options] = retain.mock.calls[1];
+    expect(options.updateMode).toBe("append");
+    expect(
+      content.split("\n").map((turn: string) => (JSON.parse(turn) as TransportTurn).content)
+    ).toEqual(["And 3 + 3?", "6."]);
   });
 
   it("removes Desktop startup from the retained document, preserves conversation, then appends normally", async () => {
@@ -1263,5 +1345,180 @@ describe("every session write-back path honors retainSessions", () => {
       return !src.includes("cfg.retainSessions") && !src.includes("writeBackEnabled");
     });
     expect(ungated).toEqual([]);
+  });
+});
+
+describe("runRetainHook with the live session on a session", () => {
+  const event = () => ({
+    session_id: `sess-live-${basename(root)}`,
+    transcript_path: file,
+    cwd: root,
+  });
+  const spec = {
+    harness: "claude-code",
+    hostTimeoutSec: 60,
+    parse: (ev: Record<string, unknown>) => ({
+      sessionId: ev.session_id as string,
+      transcriptPath: ev.transcript_path as string,
+      cwd: ev.cwd as string,
+    }),
+    stopShowsNotes: true,
+  };
+  let written: string[];
+
+  beforeEach(() => {
+    vi.stubEnv("HINDSIGHT_DIAG_FILE", join(root, "diag.log"));
+    rawConfig = { autoInject: "thoughts" };
+    writeFileSync(
+      file,
+      JSON.stringify({ type: "user", message: { role: "user", content: "fix it" } })
+    );
+    stdin = JSON.stringify(event());
+    written = [];
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk: unknown) => {
+      written.push(String(chunk));
+      return true;
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    syncAnswer = async () => null;
+  });
+
+  const stubClient = () => {
+    const retain = vi.fn().mockResolvedValue(undefined);
+    const makeClient = vi.fn(() => ({
+      retain,
+      supportsAppendRetain: async () => false,
+    })) as unknown as Parameters<typeof runRetainHook>[1];
+    return { retain, makeClient };
+  };
+
+  it("leaves saving to the session; a late note is shown to the user, never as an error, and waits for the next prompt", async () => {
+    const rendered = `${NOTE_LEAD.replace("thought:", "thought #7:")} K is 1024. Source: git show abc. Share it with the user: …`;
+    syncAnswer = async () => ({ notes: [rendered], unsupported: false });
+    const { retain, makeClient } = stubClient();
+    await runRetainHook(spec, makeClient);
+    expect(retain).not.toHaveBeenCalled();
+    // No `decision: "block"`: Claude Code labels that "Stop hook error".
+    expect(written.map((w) => JSON.parse(w))).toEqual([
+      {
+        systemMessage:
+          "Hindsight is thinking (the agent picks this up with your next message):\n- K is 1024.",
+      },
+    ]);
+    expect(takePendingContext(notesKey("claude-code"), `sess-live-${basename(root)}`)).toBe(
+      rendered
+    );
+  });
+
+  it("a headless run is not held open: a late note waits for the next prompt, as in a terminal", async () => {
+    // `claude -p` (a scheduled job). Reopening finished runs for late notes cost sde-bench 1.5 model
+    // calls a task, and most of those notes were stale (2026-12-14).
+    writeFileSync(
+      file,
+      JSON.stringify({
+        type: "user",
+        entrypoint: "sdk-cli",
+        message: { role: "user", content: "run the job" },
+      })
+    );
+    const rendered = `${NOTE_LEAD.replace("thought:", "thought #9:")} Link the stale page every run.`;
+    let calls = 0;
+    syncAnswer = async () => {
+      calls++;
+      return { notes: [rendered], unsupported: false, checking: true };
+    };
+    const { makeClient } = stubClient();
+    await runRetainHook(spec, makeClient);
+    expect(calls).toBe(1);
+    expect(written.map((w) => JSON.parse(w)).some((o) => "decision" in o)).toBe(false);
+    expect(takePendingContext(notesKey("claude-code"), `sess-live-${basename(root)}`)).toBe(
+      rendered
+    );
+  });
+
+  it("an interactive run never waits and never blocks", async () => {
+    let calls = 0;
+    syncAnswer = async () => {
+      calls++;
+      return { notes: [], unsupported: false, checking: true };
+    };
+    const { makeClient } = stubClient();
+    await runRetainHook(spec, makeClient);
+    expect(calls).toBe(1);
+    expect(written).toEqual([]);
+  });
+
+  it("never writes back itself when the session sync failed: a background sync retries the turn", async () => {
+    syncAnswer = async () => Promise.reject(new Error("down"));
+    vi.mocked(startSync).mockClear();
+    const { retain, makeClient } = stubClient();
+    const before = Date.now();
+    await runRetainHook(spec, makeClient);
+    expect(retain).not.toHaveBeenCalled();
+    expect(written).toEqual([]);
+    // The turn's end (and its reply, with the agent's verdicts) goes to a retry with a deadline:
+    // nothing after a Stop would send it again.
+    const [, ev] = vi.mocked(startSync).mock.calls[0];
+    expect(ev).toMatchObject({ session_id: `sess-live-${basename(root)}`, turn_end: true });
+    expect(ev.retry_until).toBeGreaterThan(before);
+  });
+
+  it("without the live session, the sessions API saves the turn: nothing is written back here", async () => {
+    rawConfig = { autoInject: "reflect" }; // sessionsApi on by default
+    let synced = 0;
+    syncAnswer = async () => {
+      synced++;
+      return { notes: [], unsupported: false };
+    };
+    const { retain, makeClient } = stubClient();
+    await runRetainHook(spec, makeClient);
+    expect(synced).toBe(1);
+    expect(retain).not.toHaveBeenCalled();
+  });
+
+  it("a server with sessions off (404) gets the turn written back, the turn it was found on included", async () => {
+    rawConfig = { autoInject: "reflect" };
+    syncAnswer = async () => ({ notes: [], unsupported: true });
+    const { retain, makeClient } = stubClient();
+    await runRetainHook(spec, makeClient);
+    expect(retain).toHaveBeenCalledTimes(1);
+  });
+
+  it("with sessionsApi off, writes back as before and never opens a session", async () => {
+    rawConfig = { autoInject: "reflect", sessionsApi: false };
+    let synced = 0;
+    syncAnswer = async () => {
+      synced++;
+      return { notes: ["K is 1024."], unsupported: false };
+    };
+    const { retain, makeClient } = stubClient();
+    await runRetainHook(spec, makeClient);
+    expect(synced).toBe(0);
+    expect(retain).toHaveBeenCalledTimes(1);
+    expect(written).toEqual([]);
+  });
+
+  it("opens no session when there is neither a live session nor saving", async () => {
+    rawConfig = { autoInject: "reflect", retainSessions: false };
+    let synced = 0;
+    syncAnswer = async () => {
+      synced++;
+      return null;
+    };
+    const { retain, makeClient } = stubClient();
+    await runRetainHook(spec, makeClient);
+    expect(synced).toBe(0);
+    expect(retain).not.toHaveBeenCalled();
+  });
+
+  it("writes back as before on a server without sessions", async () => {
+    syncAnswer = async () => null;
+    const { retain, makeClient } = stubClient();
+    await runRetainHook(spec, makeClient);
+    expect(retain).toHaveBeenCalledTimes(1);
   });
 });

@@ -7,7 +7,6 @@ Implements hierarchical retrieval:
 3. recall - Raw facts as ground truth
 """
 
-import json
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -112,21 +111,6 @@ def _prune_nulls(d: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in d.items() if v is not None and v != "" and v != [] and v != {}}
 
 
-def _document_metadata_from_retain_params(retain_params: Any) -> dict[str, Any] | None:
-    """Return document metadata stored under retain_params.metadata."""
-    if isinstance(retain_params, str):
-        try:
-            retain_params = json.loads(retain_params)
-        except json.JSONDecodeError:
-            return None
-
-    if not isinstance(retain_params, dict):
-        return None
-
-    metadata = retain_params.get("metadata")
-    return metadata if isinstance(metadata, dict) else None
-
-
 async def tool_search_mental_models(
     memory_engine: "MemoryEngine",
     conn: "DatabaseConnection",
@@ -140,9 +124,10 @@ async def tool_search_mental_models(
     tag_groups: "list | None" = None,
     exclude_ids: list[str] | None = None,
     last_memory_write_at: datetime | None = None,
+    enable_text_search: bool = True,
 ) -> dict[str, Any]:
     """
-    Search user-curated mental models by semantic similarity.
+    Search user-curated mental models by keyword and semantic similarity.
 
     Mental models are high-quality, manually created summaries about specific topics.
     They should be searched FIRST as they represent the most reliable synthesized knowledge.
@@ -161,95 +146,48 @@ async def tool_search_mental_models(
         exclude_ids: Optional list of mental model IDs to exclude (e.g., when refreshing a mental model)
         last_memory_write_at: The bank's newest memory write, resolved once per reflect. Skips the
             per-model staleness query for any model refreshed at or after it.
+        enable_text_search: The bank's keyword-search switch; off leaves a vector-only ranking.
 
     Returns:
         Dict with matching mental models including content and freshness info
     """
-    from ..memory_engine import _mental_model_stale_scope_from_row, _page_snippet
-    from ..search.tags import build_tag_groups_where_clause, build_tags_where_clause
+    from ..memory_engine import PageTagFilter, _mental_model_stale_scope_from_row, _page_snippet
 
-    # Build filters dynamically
-    filters = ""
-    params: list[Any] = [bank_id, str(query_embedding), max_results]
-    next_param = 4
-
-    # Exact matching treats absent or empty tags as the global scope. Do not
-    # skip the filter, or mental models would see every scope while the other
-    # reflect retrieval tools correctly see only untagged data.
-    if tags or tags_match == "exact":
-        built = build_tags_where_clause(tags, param_offset=next_param, match=tags_match)
-        tag_clause = built.sql
-        tag_params = built.params
-        next_param = built.next_param_offset
-        filters += f" {tag_clause}"
-        params.extend(tag_params)
-
-    if tag_groups:
-        built = build_tag_groups_where_clause(tag_groups, next_param)
-        groups_clause = built.sql
-        groups_params = built.params
-        next_param = built.next_param_offset
-        filters += f" {groups_clause}"
-        params.extend(groups_params)
-
-    if exclude_ids:
-        filters += f" AND id != ALL(${next_param}::text[])"
-        params.append(exclude_ids)
-        next_param += 1
-
-    # Search mental models by embedding similarity.
-    #
-    # A store that indexes pages answers the ranking and the relevance; Postgres still hydrates the
-    # rows, because the store holds only the searchable half. The tag scope and `exclude_ids` are
-    # pushed down rather than applied afterwards: a hit that gets discarded here has already taken a
-    # top-k slot from a page that would have qualified.
-    from ..memories import get_memories
-
-    store = get_memories()
-    if store.store_owned_for(bank_id):
-        matches = await store.search_pages_semantic(
-            bank_id,
-            embedding=list(query_embedding),
-            limit=max_results,
-            tags=tags,
-            tags_match=tags_match,
-            tag_groups=tag_groups,
-            exclude_ids=exclude_ids,
-        )
-        relevance_by_id = {m.page_id: m.score for m in matches}
-        rows = (
-            await conn.fetch(
-                f"""
-                SELECT
-                    id, name, content,
-                    tags, created_at, last_refreshed_at, last_memory_seen_at, trigger
-                FROM {fq_table("mental_models")}
-                WHERE bank_id = $1 AND id = ANY($2::text[])
-                """,
-                bank_id,
-                list(relevance_by_id),
-            )
-            if relevance_by_id
-            else []
-        )
-        # The store ranked them; the SELECT did not preserve that, so restore it here rather than
-        # returning whatever order the planner produced.
-        rows = sorted(rows, key=lambda r: -relevance_by_id.get(str(r["id"]), 0.0))
-    else:
-        relevance_by_id = None
-        rows = await conn.fetch(
+    # The same ranking the page search API uses: BM25 over the whole page text fused with the
+    # page vector. The vector alone only sees roughly the first 512 tokens of a page, so a page
+    # whose answer sits further down used to rank below one whose opening merely sounds closer
+    # (#6010). The tag scope and `exclude_ids` are pushed into each arm rather than applied
+    # afterwards: a hit discarded here would already have taken a top-k slot.
+    ranked = await memory_engine._rank_mental_models(
+        bank_id,
+        query,
+        list(query_embedding) if query_embedding else None,
+        # The model picks max_results; hold it to the page search API's range.
+        limit=max(1, min(max_results, 50)),
+        tag_filter=PageTagFilter(tags=tags, tags_match=tags_match, tag_groups=tag_groups),
+        pages_only=False,
+        enable_text_search=enable_text_search,
+        exclude_ids=exclude_ids,
+        conn=conn,
+    )
+    relevance_by_id = {str(r["id"]): float(r["scores"]["final"]) for r in ranked}
+    rows = (
+        await conn.fetch(
             f"""
             SELECT
                 id, name, content,
-                tags, created_at, last_refreshed_at, last_memory_seen_at, trigger,
-                1 - (embedding <=> $2::vector) as relevance
+                tags, created_at, last_refreshed_at, last_memory_seen_at, trigger
             FROM {fq_table("mental_models")}
-            WHERE bank_id = $1 AND embedding IS NOT NULL {filters}
-            ORDER BY embedding <=> $2::vector
-            LIMIT $3
+            WHERE bank_id = $1 AND id = ANY($2::text[])
             """,
-            *params,
+            bank_id,
+            list(relevance_by_id),
         )
+        if relevance_by_id
+        else []
+    )
+    # The SELECT does not preserve the ranking, so restore it.
+    rows = sorted(rows, key=lambda r: -relevance_by_id[str(r["id"])])
 
     # Per-MM staleness: new in-scope memories since last refresh (includes pending).
     # Every model gets the exact, scoped answer — the agent trusts a model without a
@@ -306,12 +244,9 @@ async def tool_search_mental_models(
                     }
                 ),
                 "tags": row["tags"] or [],
-                # The store path carries relevance beside the rows (its SELECT hydrates only what
-                # the store does not hold); the SQL path has it as a computed column.
-                "relevance": round(
-                    relevance_by_id[str(row["id"])] if relevance_by_id is not None else row["relevance"],
-                    4,
-                ),
+                # The fused rank score, 0..1: 1.0 is first on both the keyword and the vector
+                # arm. It says where a page placed for this query, not how well it matched.
+                "relevance": round(relevance_by_id[str(row["id"])], 4),
                 "updated_at": last_refreshed_at.isoformat() if last_refreshed_at else None,
                 "is_stale": is_stale,
                 "staleness_reason": staleness_reason,
@@ -686,14 +621,18 @@ async def tool_expand(
     conn: "DatabaseConnection",
     bank_id: str,
     memory_ids: list[str],
-    depth: str,
     *,
     tags: list[str] | None,
     tags_match: TagsMatch,
     tag_groups: list[TagGroup] | None,
 ) -> dict[str, Any]:
     """
-    Expand multiple memories to get chunk or document context.
+    Expand multiple memories to the chunk each was extracted from.
+
+    A chunk, never the whole source document: a document can be a commit whose diff deletes
+    dozens of files or a long chat, and one ``depth="document"`` read put 83k tokens into a
+    reflect's answer call for a 284-token answer (sde-bench listmerge, 2026-12-17). The chunk
+    holds the text the memory was extracted from, which is what the answer needs.
 
     The reader's tag filter applies twice (#5030): a memory outside it reads as not
     found, and a visible memory's chunk or document is returned only when that
@@ -705,13 +644,12 @@ async def tool_expand(
         conn: Database connection
         bank_id: Bank identifier
         memory_ids: List of memory unit IDs
-        depth: "chunk" or "document"
         tags: The reader's tag filter (same as the recall it expands)
         tags_match: How ``tags`` is matched
         tag_groups: The reader's compound tag filter, already fuzzy-resolved
 
     Returns:
-        Dict with results array, each containing memory, chunk, and optionally document data
+        Dict with results array, each containing the memory and its chunk
     """
     if not memory_ids:
         return {"error": "memory_ids is required and must not be empty"}
@@ -768,32 +706,13 @@ async def tool_expand(
     memories = [{**dict(m), "chunk_id": None, "document_id": None} if m["id"] in withheld_ids else m for m in memories]
     memory_map = {row["id"]: row for row in memories}
 
-    # Collect chunk_ids and document_ids for batch fetching
+    # Batch fetch the chunks through the store, which owns the `chunks` rows as well as the memories.
     chunk_ids = [m["chunk_id"] for m in memories if m["chunk_id"]]
-    doc_ids_from_chunks: set[str] = set()
-    doc_ids_direct: set[str] = set()
-
-    # Batch fetch all chunks, and the documents behind them — both through the store, which
-    # owns the `chunks` and `documents` rows as well as the memories.
     chunk_map: dict[str, Any] = {}
     if chunk_ids:
         chunk_map = await _store.expand_chunks(
             conn=conn, fq_table=fq_table, bank_id=bank_id, memories=memories, chunk_ids=chunk_ids
         )
-        if depth == "document":
-            doc_ids_from_chunks = {c["document_id"] for c in chunk_map.values() if c["document_id"]}
-
-    # Collect direct document IDs (memories without chunks)
-    if depth == "document":
-        for m in memories:
-            if not m["chunk_id"] and m["document_id"]:
-                doc_ids_direct.add(cast(str, m["document_id"]))
-
-    # Batch fetch all documents
-    doc_map: dict[str, Any] = {}
-    all_doc_ids = list(doc_ids_from_chunks | doc_ids_direct)
-    if all_doc_ids:
-        doc_map = await _store.expand_documents(conn=conn, fq_table=fq_table, bank_id=bank_id, document_ids=all_doc_ids)
 
     # Build results
     results: list[dict[str, Any]] = []
@@ -826,8 +745,7 @@ async def tool_expand(
         }
 
         if memory["id"] in withheld_ids:
-            # Said outright so the agent stops asking, rather than retrying a depth that will
-            # never answer.
+            # Said outright so the agent stops asking, rather than retrying.
             item["source_withheld"] = "The source of this memory is outside the current tag scope."
 
         # Add chunk if available
@@ -843,24 +761,6 @@ async def tool_expand(
                     "mentioned_at": mentioned_at,
                 }
             )
-            # Add document if depth=document
-            if depth == "document" and chunk["document_id"] in doc_map:
-                doc = doc_map[chunk["document_id"]]
-                item["document"] = {
-                    "id": doc["id"],
-                    "full_text": doc["original_text"],
-                    "metadata": _document_metadata_from_retain_params(doc["retain_params"]),
-                    "retain_params": doc["retain_params"],
-                }
-        elif memory["document_id"] and depth == "document" and memory["document_id"] in doc_map:
-            # No chunk, but has document_id
-            doc = doc_map[cast(str, memory["document_id"])]
-            item["document"] = {
-                "id": doc["id"],
-                "full_text": doc["original_text"],
-                "metadata": _document_metadata_from_retain_params(doc["retain_params"]),
-                "retain_params": doc["retain_params"],
-            }
 
         results.append(item)
 

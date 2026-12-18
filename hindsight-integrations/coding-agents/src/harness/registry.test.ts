@@ -15,6 +15,7 @@ describe("HARNESS_NAMES", () => {
         "kilo",
         "cline-cli",
         "pi",
+        "omo",
         "prime-agent",
         "dsh",
         "claude-code",
@@ -32,9 +33,10 @@ describe("HARNESS_NAMES", () => {
         "kimi-code",
         "workbuddy",
         "codebuddy",
+        "amp",
       ])
     );
-    expect(HARNESS_NAMES).toHaveLength(22);
+    expect(HARNESS_NAMES).toHaveLength(24);
   });
 
   // Family guard: a new harness that lands without a Docker E2E setup is never driven through its
@@ -48,7 +50,9 @@ describe("HARNESS_NAMES", () => {
     // WorkBuddy ships inside Tencent's desktop app — same story as TraeCode: no documented
     // headless mode a container could drive. CodeBuddy Code has a CLI, but driving it needs a
     // Tencent account. Both are covered by installer.test.ts and their transcript-reader tests.
-    const exempt = new Set(["antigravity-cli", "traecode", "workbuddy", "codebuddy"]);
+    // Amp runs every turn through ampcode.com, so a container would need a signed-in Amp account;
+    // its plugin is covered by amp-plugin.test.ts against a stand-in of the plugin API.
+    const exempt = new Set(["antigravity-cli", "traecode", "workbuddy", "codebuddy", "amp"]);
     const root = fileURLToPath(new URL("../..", import.meta.url));
     const setups = new Set(ALL_HARNESS_SETUPS.map((setup) => setup.name));
     for (const name of HARNESS_NAMES.filter((n) => !exempt.has(n))) {
@@ -103,11 +107,12 @@ describe("getHarness", () => {
     expect(() => adapter.createRuntime({} as never)).toThrow(/src\/cline\.ts/);
   });
 
-  it("resolves pi and Prime Agent to their own runtimes", async () => {
-    // pi is an extension (src/pi.ts); Prime Agent 0.10's runtime runs inside the MCP server
-    // (src/prime-agent.ts). Swapping them would retain one host's sessions under the other's bank.
+  it("resolves pi, omo and Prime Agent to their own runtimes", async () => {
+    // pi and omo are extensions (src/pi.ts, src/omo.ts); Prime Agent 0.10's runtime runs inside the
+    // MCP server (src/prime-agent.ts). Swapping them would file one host's sessions under another's.
     for (const [name, entry] of [
       ["pi", /src\/pi\.ts/],
+      ["omo", /src\/omo\.ts/],
       ["prime-agent", /src\/prime-agent\.ts/],
     ] as const) {
       const adapter = await getHarness(name);
@@ -173,12 +178,41 @@ describe("every plugin entrypoint reports the harness the registry maps it to", 
    *  entrypoint that names itself some new way fails here until this list is widened, which is
    *  exactly the review that a new host needs.  */
   const DECLARES_HARNESS =
-    /(?:createPluginEntry|createOpencode2PluginEntry|createPiExtension)\("([^"]+)"\)|const HARNESS = "([^"]+)"/;
+    /(?:createPluginEntry|createOpencode2PluginEntry|createPiExtension|createAmpPlugin)\("([^"]+)"\)|const HARNESS = "([^"]+)"/;
 
   it.each(Object.entries(PLUGIN_ENTRYPOINTS))("%s (%s)", (harness, entry) => {
     const declaration = readFileSync(join(PKG, entry), "utf8").match(DECLARES_HARNESS);
     expect(declaration, `${entry} names no harness in a form this guard recognises`).not.toBeNull();
     expect(declaration![1] ?? declaration![2]).toBe(harness);
+  });
+});
+
+/**
+ * The pi-family extension hosts (every entrypoint built on createPiExtension: pi, omo, ...) share one
+ * installer shape, and each new fork has to be added to the same four places by hand. Assert it over
+ * the family, so the next pi fork cannot land with its bundle, skill or history reader missing.
+ */
+describe("every pi-family extension host is fully wired", () => {
+  const PKG = fileURLToPath(new URL("../..", import.meta.url));
+  const family = Object.entries(PLUGIN_ENTRYPOINTS).filter(([, entry]) =>
+    readFileSync(join(PKG, entry), "utf8").includes("createPiExtension(")
+  );
+
+  it("finds pi and omo", () => {
+    expect(family.map(([h]) => h)).toEqual(expect.arrayContaining(["pi", "omo"]));
+  });
+
+  it.each(family)("%s", async (harness, entry) => {
+    const { INSTALLERS } = await import("../installer");
+    const { SKILL_DIRS } = await import("../core/skill-dirs");
+    const { importLocalHistory } = await import("../core/history");
+    // The installer registers dist/<harness>.js, so tsup must build that bundle from the entrypoint.
+    expect(readFileSync(join(PKG, "tsup.config.ts"), "utf8")).toContain(`${harness}: "${entry}"`);
+    expect(INSTALLERS.map((i) => i.name)).toContain(harness);
+    expect(SKILL_DIRS[harness], `${harness} has no skills directory`).toBeDefined();
+    expect(importLocalHistory(harness, "/nonexistent/repo", "/nonexistent/home").supported).toBe(
+      true
+    );
   });
 });
 
@@ -198,6 +232,7 @@ const COMPACTION_SIGNAL: Record<string, string> = {
   kilo: "event session.compacted (opencode fork, same plugin entry)",
   opencode2: "event session.compaction.ended",
   pi: "event session_compact",
+  omo: "event session_compact (pi fork, same extension adapter)",
   // No documented compaction signal on these hosts. A Claude-style host among them that does send
   // SessionStart `source: "compact"` is still handled: runSessionStartHook checks it for every host.
   "copilot-cli": "none: sessionStart sources are startup/resume/new",
@@ -212,6 +247,7 @@ const COMPACTION_SIGNAL: Record<string, string> = {
   "cline-cli": "none: the plugin API has beforeModel/afterRun only",
   dsh: "none: no compaction event among the Cordis agent events",
   "prime-agent": "none: no hooks or extensions",
+  amp: "none: the plugin events are session.start, tool.call/result and agent.start/end",
 };
 
 describe("every harness decides how a compaction reaches it (#6527)", () => {
@@ -254,9 +290,12 @@ describe("persistent-plugin hosts that replay a failed session after a restart",
     // The host hands over the transcript in its own events and offers no read by session id.
     "cline-cli": { file: "src/cline.ts", replays: false },
     pi: { file: "src/harness/pi-extension.ts", replays: false },
+    omo: { file: "src/harness/pi-extension.ts", replays: false },
     // Its transcript source returns the turns of the run it was given, whatever id it is asked
     // for: as a past-session source it would write that run into another session's document.
     "prime-agent": { file: "src/prime-agent.ts", replays: false },
+    // amp.threads.get(id) opens any thread by id, and reading it is the same full-thread read.
+    amp: { file: "src/harness/amp-plugin.ts", replays: true },
   };
 
   it("covers every persistent-plugin host", () => {

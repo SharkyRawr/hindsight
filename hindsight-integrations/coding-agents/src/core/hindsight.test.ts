@@ -11,6 +11,7 @@ import {
   DEFAULT_OBSERVATION_SCOPES,
   HindsightClient,
   isNoAnswerError,
+  localIsoTimestamp,
   ReflectError,
   retryAfterMs,
 } from "./hindsight";
@@ -105,12 +106,12 @@ describe("HindsightClient document-list safety", () => {
 });
 
 describe("HindsightClient.documentTags", () => {
-  it("reads one document's tags from the id-filtered listing, not the full document", async () => {
+  it("reads one document's tags from the tag-narrowed listing, never a text search (#7214)", async () => {
     const client = new HindsightClient({ apiUrl: "http://x", bank: "shared-bank" });
     const fetchMock = vi.fn(async (_url: string | URL | Request) =>
       jsonResponse(200, {
         items: [
-          { id: "gitlog:repo-fork", tags: ["gitlog-head:aaa"] },
+          { id: "gitlog:repo-fork", tags: ["source:git-log", "gitlog-head:aaa"] },
           { id: "gitlog:repo", tags: ["source:git-log", "gitlog-head:bbb"] },
         ],
         total: 2,
@@ -118,32 +119,34 @@ describe("HindsightClient.documentTags", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    expect(await client.documentTags("gitlog:repo")).toEqual(["source:git-log", "gitlog-head:bbb"]);
+    expect(await client.documentTags("gitlog:repo", "source:git-log")).toEqual([
+      "source:git-log",
+      "gitlog-head:bbb",
+    ]);
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(String(fetchMock.mock.calls[0][0])).toBe(
-      "http://x/v1/default/banks/shared-bank/documents?q=gitlog%3Arepo&limit=100&offset=0"
+    const url = String(fetchMock.mock.calls[0][0]);
+    expect(url).toBe(
+      "http://x/v1/default/banks/shared-bank/documents?tags=source%3Agit-log&tags_match=all_strict&limit=100&offset=0"
     );
+    expect(url).not.toContain("q=");
   });
 
-  it("pages past ids that only contain the requested one, and answers undefined without it", async () => {
+  it("pages past other documents under the tag, and answers undefined without the id", async () => {
     const client = new HindsightClient({ apiUrl: "http://x", bank: "shared-bank" });
-    const lookalikes = Array.from({ length: 100 }, (_, i) => ({
-      id: `gitlog:repo-${i}`,
-      tags: [],
-    }));
+    const others = Array.from({ length: 100 }, (_, i) => ({ id: `gitlog:repo-${i}`, tags: [] }));
     const fetchMock = vi.fn(async (url: string | URL | Request) =>
       jsonResponse(200, {
-        items: String(url).includes("offset=100")
-          ? [{ id: "gitlog:repo-100", tags: [] }]
-          : lookalikes,
+        items: String(url).includes("offset=100") ? [{ id: "gitlog:repo-100", tags: [] }] : others,
         total: 101,
       })
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    expect(await client.documentTags("gitlog:repo")).toBeUndefined();
+    expect(await client.documentTags("gitlog:repo", "source:git-log")).toBeUndefined();
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(String(fetchMock.mock.calls[1][0])).toContain("q=gitlog%3Arepo&limit=100&offset=100");
+    expect(String(fetchMock.mock.calls[1][0])).toContain(
+      "tags=source%3Agit-log&tags_match=all_strict&limit=100&offset=100"
+    );
   });
 });
 
@@ -669,8 +672,13 @@ describe("every client-building entrypoint forwards observationScopes and apiHea
     });
   }
 
+  /** Clients that never retain: the session client only appends, and the session's own scopes
+   *  ride in its options (sessionOptions in core/session-sync.ts). */
+  const NO_RETAIN = ["core/live-entry.ts"];
+
   it("has no module that builds a client without passing cfg.observationScopes", () => {
     const dropped = sourceFiles(SRC).filter((rel) => {
+      if (NO_RETAIN.includes(rel)) return false;
       const src = readFileSync(join(SRC, rel), "utf8");
       // `makeClient({` is the hook/session-start seam: the ClientOpts are built there even though
       // the constructor call itself is the injected default further up the file.
@@ -698,8 +706,9 @@ describe("every client-building entrypoint forwards observationScopes and apiHea
   it("has no client construction without the configured apiHeaders", () => {
     const dropped = sourceFiles(SRC).filter((rel) => {
       const src = readFileSync(join(SRC, rel), "utf8");
-      // A call opens its options on the same line; the doc comments that name it write `({...})`.
-      const builds = (src.match(/(new HindsightClient|makeClient)\(\{\n/g) ?? []).length;
+      // A call's options start after whitespace (a newline, or a space on one line); the doc
+      // comments that name it write `({...})`. Matching only a newline missed a one-line call.
+      const builds = (src.match(/(new HindsightClient|makeClient)\(\{\s/g) ?? []).length;
       return builds > 0 && (src.match(/headers: cfg\.apiHeaders/g) ?? []).length < builds;
     });
     expect(dropped).toEqual([]);
@@ -833,6 +842,7 @@ describe("HindsightClient.recallObservations", () => {
 
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
       query: "goal",
+      query_timestamp: expect.any(String),
       types: ["world", "experience"],
       max_tokens: 250,
       // An option the client knows nothing about rides along untouched — the point of the object.
@@ -922,6 +932,36 @@ describe("HindsightClient.recallObservations", () => {
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body)).types).toBeNull();
   });
 
+  // #7276: without a timestamp the server anchors "yesterday" to the UTC day.
+  it("sends the local time with its UTC offset as query_timestamp", async () => {
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      jsonResponse(200, { results: [] })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    await new HindsightClient({ apiUrl: "http://x", bank: "b" }).recallObservations("goal", {
+      timeoutMs: 5_000,
+    });
+    const ts = JSON.parse(String(fetchMock.mock.calls[0][1]?.body)).query_timestamp as string;
+    expect(ts).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/);
+    // Same instant as now, give or take the test's own run time.
+    expect(Math.abs(Date.parse(ts) - Date.now())).toBeLessThan(60_000);
+  });
+
+  it("lets a query_timestamp pinned in recallOptions win", async () => {
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      jsonResponse(200, { results: [] })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    await new HindsightClient({
+      apiUrl: "http://x",
+      bank: "b",
+      recallOptions: { query_timestamp: "2023-05-30T23:40:00" },
+    }).recallObservations("goal", { timeoutMs: 5_000 });
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body)).query_timestamp).toBe(
+      "2023-05-30T23:40:00"
+    );
+  });
+
   it("never lets recallOptions replace the query — the goal is not configurable", async () => {
     const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
       jsonResponse(200, { results: [{ text: "only" }] })
@@ -951,6 +991,7 @@ describe("HindsightClient.recallObservations", () => {
     expect(String(url)).toBe("http://x/v1/default/banks/b/memories/recall");
     expect(JSON.parse(String(init?.body))).toEqual({
       query: "goal",
+      query_timestamp: expect.any(String),
       types: ["observation"],
       budget: "low",
       max_tokens: 2000,
@@ -1093,5 +1134,251 @@ describe("HindsightClient.listPages timeout", () => {
         Object.assign(new TypeError("fetch failed"), { cause: { code: "ENOTFOUND" } })
       )
     ).toBe(true);
+  });
+});
+
+describe("localIsoTimestamp", () => {
+  // getTimezoneOffset is stubbed so the test does not depend on the machine's zone.
+  const at = (offsetMin: number, y: number, mo: number, d: number, h: number, mi: number): Date => {
+    const date = new Date(y, mo - 1, d, h, mi, 0);
+    vi.spyOn(date, "getTimezoneOffset").mockReturnValue(offsetMin);
+    return date;
+  };
+  afterEach(() => vi.restoreAllMocks());
+
+  it("keeps the local wall clock and a positive offset (UTC+8 just after midnight)", () => {
+    expect(localIsoTimestamp(at(-480, 2026, 12, 6, 0, 30))).toBe("2026-12-06T00:30:00+08:00");
+  });
+
+  it("writes negative and half-hour offsets", () => {
+    expect(localIsoTimestamp(at(300, 2026, 1, 2, 23, 5))).toBe("2026-01-02T23:05:00-05:00");
+    expect(localIsoTimestamp(at(-330, 2026, 1, 2, 3, 4))).toBe("2026-01-02T03:04:00+05:30");
+    expect(localIsoTimestamp(at(0, 2026, 1, 2, 3, 4))).toBe("2026-01-02T03:04:00+00:00");
+  });
+});
+
+// #7286: an auth proxy (Cloudflare Access) answers an expired token with a 302 to its login page on
+// ANOTHER host. fetch followed it and got a 200 HTML page, so a retain "succeeded" and the session
+// was marked saved. Real servers, because `redirected`/`url` only come from a real redirect.
+describe("HindsightClient redirects", () => {
+  type Seen = { path: string; token: string | undefined; method?: string; body: string };
+  async function stubs(
+    api: (seen: Seen, loginUrl: string) => { status: number; location?: string }
+  ) {
+    const seen: Seen[] = [];
+    const loginHits: Record<string, string | string[] | undefined>[] = [];
+    const login = createServer((q, res) => {
+      loginHits.push(q.headers);
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end("<html>Sign in</html>");
+    });
+    await new Promise<void>((r) => login.listen(0, r));
+    // 127.0.0.1 vs localhost: the same machine, but a different HOST as far as the client knows.
+    const loginUrl = `http://localhost:${(login.address() as AddressInfo).port}/cdn-cgi/access/login`;
+    const apiServer = createServer(async (q, res) => {
+      let body = "";
+      for await (const chunk of q) body += chunk;
+      const token = q.headers["cf-access-token"] as string | undefined;
+      const s = { path: q.url ?? "", token, method: q.method, body };
+      seen.push(s);
+      const { status, location } = api(s, loginUrl);
+      res.writeHead(status, {
+        "Content-Type": "application/json",
+        ...(location ? { Location: location } : {}),
+      });
+      res.end(status === 200 ? JSON.stringify({ operation_id: "op-1" }) : "");
+    });
+    await new Promise<void>((r) => apiServer.listen(0, "127.0.0.1", r));
+    const apiUrl = `http://127.0.0.1:${(apiServer.address() as AddressInfo).port}`;
+    const close = () => {
+      login.close();
+      apiServer.close();
+    };
+    return { apiUrl, seen, loginHits, close };
+  }
+
+  it("throws instead of reading another host's login page as a successful retain", async () => {
+    const { apiUrl, close } = await stubs((_s, loginUrl) => ({ status: 302, location: loginUrl }));
+    try {
+      const client = new HindsightClient({ apiUrl, bank: "b" });
+      await expect(client.retain("transcript", "ctx", "doc", [], "conversation")).rejects.toThrow(
+        /redirected to http:\/\/localhost:\d+ and never reached Hindsight/
+      );
+      expect(client.opIds).toEqual([]);
+    } finally {
+      close();
+    }
+  });
+
+  // #7675: fetch drops only Authorization on a cross-host redirect, so apiHeaders and the header
+  // command's output reached the login host. It must get no request at all, retry included.
+  it("never sends a request, or its headers, to the other host", async () => {
+    const { apiUrl, seen, loginHits, close } = await stubs((_s, loginUrl) => ({
+      status: 302,
+      location: loginUrl,
+    }));
+    try {
+      let n = 0;
+      const client = new HindsightClient({
+        apiUrl,
+        bank: "b",
+        apiToken: "tok",
+        headers: { "x-secret": "s3cr3t" },
+        headersProvider: async () => ({ "cf-access-token": `t${n++}` }),
+      });
+      await expect(client.retain("transcript", "ctx", "doc", [], "conversation")).rejects.toThrow(
+        /redirected to http:\/\/localhost:\d+ and never reached Hindsight/
+      );
+      expect(seen).toHaveLength(2); // the refreshed header earned one retry, to the API only
+      expect(loginHits).toEqual([]);
+    } finally {
+      close();
+    }
+  });
+
+  it("still refuses another host's answer when the host's own fetch followed the redirect", async () => {
+    const followed = new Response("<html>Sign in</html>", { status: 200 });
+    Object.defineProperties(followed, {
+      redirected: { value: true },
+      url: { value: "http://login.example/cdn-cgi/access/login" },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => followed)
+    );
+    const client = new HindsightClient({ apiUrl: "http://api.example", bank: "b" });
+    await expect(client.req("GET", "http://api.example/x")).rejects.toThrow(
+      /redirected to http:\/\/login\.example and never reached Hindsight/
+    );
+  });
+
+  it.each([
+    [307, "POST", "POST", true],
+    [308, "POST", "POST", true],
+    [303, "POST", "GET", false],
+    [302, "POST", "GET", false],
+    [301, "POST", "GET", false],
+    [302, "PUT", "PUT", true],
+  ])("follows a same-host %i %s as fetch does", async (status, sent, followed, keepsBody) => {
+    const { apiUrl, seen, close } = await stubs((s) =>
+      s.path.startsWith("/moved") ? { status: 200 } : { status, location: `/moved${s.path}` }
+    );
+    try {
+      const client = new HindsightClient({ apiUrl, bank: "b" });
+      await client.req(sent, `${apiUrl}/x`, { a: 1 });
+      expect(seen.map((s) => [s.path, s.method, s.body])).toEqual([
+        ["/x", sent, '{"a":1}'],
+        ["/moved/x", followed, keepsBody ? '{"a":1}' : ""],
+      ]);
+    } finally {
+      close();
+    }
+  });
+
+  // What fetch did on these hops, kept: another port or scheme on the same hostname loses
+  // `Authorization` and `Cookie`, and a redirect that drops the body drops its `Content-*` headers.
+  it("follows another port on the same hostname without Authorization, like fetch", async () => {
+    const calls: { url: string; headers: Record<string, string> }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        calls.push({ url, headers: init.headers as Record<string, string> });
+        return calls.length === 1
+          ? new Response(null, { status: 303, headers: { Location: "http://api.example:9000/y" } })
+          : jsonResponse(200, {});
+      })
+    );
+    const client = new HindsightClient({
+      apiUrl: "http://api.example",
+      bank: "b",
+      apiToken: "tok",
+      headers: { "x-secret": "s", Cookie: "CF_Authorization=c", "Content-Language": "en" },
+    });
+    await client.req("POST", "http://api.example/x", { a: 1 });
+    expect(calls.map((c) => c.url)).toEqual(["http://api.example/x", "http://api.example:9000/y"]);
+    expect(calls[0].headers).toMatchObject({ Authorization: "Bearer tok", "x-secret": "s" });
+    expect(calls[1].headers["x-secret"]).toBe("s");
+    for (const h of ["Authorization", "Cookie", "Content-Type", "Content-Language"])
+      expect(calls[1].headers).not.toHaveProperty(h);
+  });
+
+  it("refuses an https -> http downgrade on the same hostname", async () => {
+    const fetchMock = vi.fn(
+      async () => new Response(null, { status: 301, headers: { Location: "http://api.example/x" } })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new HindsightClient({ apiUrl: "https://api.example", bank: "b" });
+    await expect(client.req("GET", "https://api.example/x")).rejects.toThrow(
+      /redirected to http:\/\/api\.example and never reached Hindsight — plain http, refused/
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives up on a same-host redirect loop", async () => {
+    const { apiUrl, seen, close } = await stubs(() => ({ status: 307, location: "/again" }));
+    try {
+      const client = new HindsightClient({ apiUrl, bank: "b" });
+      await expect(client.req("GET", `${apiUrl}/x`)).rejects.toThrow(
+        /redirected more than 5 times/
+      );
+      expect(seen).toHaveLength(6);
+    } finally {
+      close();
+    }
+  });
+
+  it("still follows a redirect on the same host", async () => {
+    const { apiUrl, seen, close } = await stubs((s) =>
+      s.path.startsWith("/moved") ? { status: 200 } : { status: 307, location: `/moved${s.path}` }
+    );
+    try {
+      const client = new HindsightClient({ apiUrl, bank: "b" });
+      await client.retain("transcript", "ctx", "doc", [], "conversation");
+      expect(client.opIds).toEqual(["op-1"]);
+      expect(seen.map((s) => s.path)).toEqual([
+        "/v1/default/banks/b/memories",
+        "/moved/v1/default/banks/b/memories",
+      ]);
+    } finally {
+      close();
+    }
+  });
+
+  it("re-runs the header command on a login redirect and retries once with the fresh value", async () => {
+    const { apiUrl, seen, close } = await stubs((s, loginUrl) =>
+      s.token === "fresh" ? { status: 200 } : { status: 302, location: loginUrl }
+    );
+    const asked: boolean[] = [];
+    try {
+      const client = new HindsightClient({
+        apiUrl,
+        bank: "b",
+        headersProvider: async (refresh) => {
+          asked.push(refresh);
+          return { "cf-access-token": refresh ? "fresh" : "expired" };
+        },
+      });
+      await client.retain("transcript", "ctx", "doc", [], "conversation");
+      expect(client.opIds).toEqual(["op-1"]);
+      expect(asked).toEqual([false, true]);
+      expect(seen.map((s) => s.token)).toEqual(["expired", "fresh"]);
+    } finally {
+      close();
+    }
+  });
+
+  it("re-runs the header command on a 403, and does not retry when the value did not change", async () => {
+    const { apiUrl, seen, close } = await stubs(() => ({ status: 403 }));
+    try {
+      const client = new HindsightClient({
+        apiUrl,
+        bank: "b",
+        headersProvider: async () => ({ "cf-access-token": "same" }),
+      });
+      await expect(client.req("GET", `${apiUrl}/thing`)).rejects.toThrow(/403/);
+      expect(seen).toHaveLength(1);
+    } finally {
+      close();
+    }
   });
 });

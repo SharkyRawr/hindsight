@@ -124,8 +124,8 @@ Reflect's search of [linked knowledge banks](#linking-to-a-memory-bank) is reran
 
 **4. Fit the budget.** Two settings decide how much comes back:
 
-- **`budget`** (`low`, `mid`, `high`) is how many scored candidates stay in the running: 50, 200 or 500. A higher budget reaches further down the list, but takes longer.
-- **`max_tokens`** (default 4096) is how much text the results can add up to. The best hits go in first. Each text hit comes with the passages around it, so you get the paragraph, not a cut sentence. Any budget left over widens the best hits a little more. An image, page or clip costs a small fixed amount plus its text.
+- **`budget`** (`low`, `mid`, `high`) is how many scored candidates stay in the running: 50, 200 or 500. A higher budget reaches further down the list, but takes longer. Views of one thing count once toward that number: when views leave the candidates short of things, search looks once more, deeper.
+- **`max_tokens`** (default 4096) is how much text the results can add up to. The best hits go in first. Each text hit comes with the passages around it, so you get the paragraph, not a cut sentence. Any budget left over widens the best hits a little more. An image, page or clip costs a small fixed amount plus its text. Pictures or clips that an ingestion strategy marks as views of one thing come back as one result, the best-ranked view; the other views are left out at no cost.
 
 Results don't carry a score: scores are only comparable within one search, so the order is what to rely on. Pass `trace: true` to see everything: every candidate, its score at each step, the keywords used and their weight, what the budget kept, and how long each step took, rerank included. The control plane's search shows the same trace.
 
@@ -190,6 +190,12 @@ A knowledge bank isn't limited to text. Every passage, whatever it came from, go
 
 Which kinds of file a server takes depends on its embedder. The default, EmbeddingGemma 2, runs inside the server and reads text, images, audio and video. A text-only embedder takes text, and PDFs through their text layer. See [Configuration](./configuration.md#knowledge-banks) for the embedders and their settings.
 
+## Memory
+
+The default embedder, EmbeddingGemma 2, runs inside the server. It loads the first time a knowledge bank ingests or searches, then stays loaded: about 3.7 GB of RAM, and above 5 GB while it embeds PDF pages. That comes on top of the rest of the server, so give a server that uses knowledge banks about **8 GB**. See [Hardware](./installation.md#hardware).
+
+To keep that memory free, set `HINDSIGHT_API_KB_EMBEDDINGS_PROVIDER` to a hosted embedder (`gemini`, `vertex`, `voyage`, `cohere`, `openai`), or to `text` to reuse the memory banks' embedder for text only.
+
 ---
 
 ## Over MCP
@@ -206,4 +212,4 @@ Each knowledge bank can change how its own files are split: the size of a text p
 
 ## Ingestion Strategies
 
-An ingestion strategy runs your own code on some file types before a knowledge bank splits them: unpack an archive, run OCR on scanned PDFs, or read a file format the bank doesn't know. Your code returns either more files, each ingested as its own document, or passages already cut. You set strategies up on the server (see [Configuration](./configuration.md#knowledge-banks)), and each ingest can pick one by name.
+An ingestion strategy runs your own code on some file types before a knowledge bank splits them: unpack an archive, run OCR on scanned PDFs, or read a file format the bank doesn't know. Your code returns either more files, each ingested as its own document, or passages already cut. Passages can mark pictures or clips that show one thing from different sides, such as a 3D model rendered from several angles, with the same `view_of`: search finds the thing by any of its views and returns it once. You set strategies up on the server (see [Configuration](./configuration.md#knowledge-banks)), and each ingest can pick one by name.

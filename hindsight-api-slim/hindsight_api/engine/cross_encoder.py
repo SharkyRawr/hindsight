@@ -26,6 +26,7 @@ from .._thread_limits import bound_onnx_session, onnx_intra_op_threads
 from ..config import (
     DEFAULT_DECISION_MODEL_MAX_REQUEST_TOKENS,
     DEFAULT_LITELLM_API_BASE,
+    DEFAULT_RERANKER_ALIBABA_BASE_URL,
     DEFAULT_RERANKER_ALIBABA_MODEL,
     DEFAULT_RERANKER_COHERE_MAX_CONCURRENT,
     DEFAULT_RERANKER_COHERE_MODEL,
@@ -63,9 +64,10 @@ from ..config import (
     RerankerMemberConfig,
 )
 from .aiohttp_session import LoopLocal, LoopLocalSession, UpstreamHTTPError, per_phase_timeout, raise_for_status
+from .azure_entra import azure_entra_token, is_azure_entra
 from .bank_attribution import reranker_bank_attribution_headers
 from .decision_model import DecisionModel
-from .llm_trace import RERANK_SCOPE, trace_model_call
+from .llm_trace import RERANK_SCOPE, record_retried_model_attempt, trace_model_call
 from .local_device import (
     LOCAL_MODEL_BUILD_LOCK,
     align_local_model_weights,
@@ -601,6 +603,7 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
 
         async with semaphore:
             for attempt in range(self.max_retries + 1):
+                attempt_started = time.monotonic()
                 try:
                     async with session.request(method, url, **kwargs) as response:
                         await raise_for_status(response)
@@ -612,6 +615,7 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
                             f"TEI request failed (attempt {attempt + 1}/{self.max_retries + 1}): {e}. "
                             f"Retrying in {delay}s..."
                         )
+                        record_retried_model_attempt(e, attempt_started)
                         await asyncio.sleep(delay)
                         delay *= 2  # Exponential backoff
                 except aiohttp.ClientError as e:
@@ -623,6 +627,7 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
                             f"TEI request failed (attempt {attempt + 1}/{self.max_retries + 1}): {e}. "
                             f"Retrying in {delay}s..."
                         )
+                        record_retried_model_attempt(e, attempt_started)
                         await asyncio.sleep(delay)
                         delay *= 2  # Exponential backoff
                 except OSError as e:
@@ -634,6 +639,7 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
                             f"TEI request failed (attempt {attempt + 1}/{self.max_retries + 1}): {e}. "
                             f"Retrying in {delay}s..."
                         )
+                        record_retried_model_attempt(e, attempt_started)
                         await asyncio.sleep(delay)
                         delay *= 2  # Exponential backoff
                 except UpstreamHTTPError as e:
@@ -650,6 +656,7 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
                             f"TEI transient error (attempt {attempt + 1}/{self.max_retries + 1}): {e}. "
                             f"Retrying in {sleep_delay:.2f}s..."
                         )
+                        record_retried_model_attempt(e, attempt_started)
                         await asyncio.sleep(sleep_delay)
                         delay *= 2
                     else:
@@ -787,6 +794,7 @@ class CohereCompatibleRerankClient:
         timeout: float = 60.0,
         include_top_n: bool = True,
         include_return_documents: bool = False,
+        extra_body: dict[str, Any] | None = None,
     ):
         self.api_key = api_key
         self.model = model
@@ -794,13 +802,15 @@ class CohereCompatibleRerankClient:
         self.timeout = timeout
         self.include_top_n = include_top_n
         self.include_return_documents = include_return_documents
+        # Operator-supplied JSON merged last into every request (e.g. OpenRouter's
+        # {"provider": {"zdr": true}} routing, #7055), so it can override the fields above.
+        self.extra_body = extra_body
         self.initialized = False
         self._session = LoopLocalSession(
             timeout=per_phase_timeout(timeout),
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            },
+            headers={"Content-Type": "application/json"}
+            if is_azure_entra(api_key)
+            else {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
         )
 
     async def initialize(self) -> None:
@@ -841,10 +851,15 @@ class CohereCompatibleRerankClient:
         }
         if self.include_top_n:
             body["top_n"] = len(documents)
+        if self.extra_body:
+            body.update(self.extra_body)
 
+        headers = reranker_bank_attribution_headers()
+        if is_azure_entra(self.api_key):
+            headers = {**headers, "Authorization": f"Bearer {await azure_entra_token()}"}
         async with self._session.get().post(
             self.rerank_url,
-            headers=reranker_bank_attribution_headers(),
+            headers=headers,
             json=body,
         ) as response:
             await raise_for_status(response)
@@ -870,6 +885,7 @@ class CohereCrossEncoder(CrossEncoderModel):
         base_url: str | None = None,
         timeout: float = 60.0,
         max_concurrent: int = DEFAULT_RERANKER_COHERE_MAX_CONCURRENT,
+        extra_body: dict[str, Any] | None = None,
     ):
         """
         Initialize Cohere cross-encoder client.
@@ -881,6 +897,8 @@ class CohereCrossEncoder(CrossEncoderModel):
             timeout: Request timeout in seconds (default: 60.0)
             max_concurrent: Rerank requests in flight at once across every recall in the
                 process; the rest wait here before sending.
+            extra_body: JSON merged into every request body. Only sent when base_url is set
+                (OpenRouter always sets it); the Cohere SDK path has no equivalent.
         """
         self.api_key = api_key
         self.model = model
@@ -903,6 +921,7 @@ class CohereCrossEncoder(CrossEncoderModel):
                 rerank_url=base_url,
                 timeout=timeout,
                 include_top_n=False,
+                extra_body=extra_body,
             )
             if base_url
             else None
@@ -2127,31 +2146,107 @@ class GoogleCrossEncoder(CrossEncoderModel):
         return all_scores
 
 
+class _DashScopeRerankResult(BaseModel):
+    index: int
+    relevance_score: float
+
+
+class _DashScopeCompatibleResponse(BaseModel):
+    results: list[_DashScopeRerankResult] = []
+
+
+class _DashScopeNativeOutput(BaseModel):
+    results: list[_DashScopeRerankResult] = []
+
+
+class _DashScopeNativeResponse(BaseModel):
+    output: _DashScopeNativeOutput
+
+
+class DashScopeRerankClient(CohereCompatibleRerankClient):
+    """DashScope rerank client speaking whichever format the configured URL serves.
+
+    DashScope has two rerank endpoints. The compatible one (``.../compatible-api/v1/reranks``)
+    takes the flat Cohere body and answers ``{results: [...]}``. The native one
+    (``.../api/v1/services/rerank/text-rerank/text-rerank``) nests the request under
+    ``input`` / ``parameters`` and answers ``{output: {results: [...]}}``; some models
+    (gte-rerank-v2, qwen3-vl-rerank) are only served there. The format follows the URL
+    path, so pasting the URL from Alibaba's docs is the only setting needed (#5491).
+    """
+
+    NATIVE_PATH_MARKER = "/services/rerank/"
+
+    def __init__(self, api_key: str, model: str, rerank_url: str, timeout: float, instruct: str | None):
+        super().__init__(api_key=api_key, model=model, rerank_url=rerank_url, timeout=timeout)
+        self.instruct = instruct
+        self.native = self.NATIVE_PATH_MARKER in rerank_url
+
+    async def scores(self, query: str | dict[str, str], documents: list[str | dict[str, str]]) -> list[float]:
+        if self.native:
+            # return_documents is left out: DashScope does not list it for qwen3.7-text-rerank,
+            # and it defaults to false anyway.
+            parameters: dict[str, object] = {"top_n": len(documents)}
+            if self.instruct:
+                parameters["instruct"] = self.instruct
+            body: dict[str, object] = {
+                "model": self.model,
+                "input": {"query": query, "documents": documents},
+                "parameters": parameters,
+            }
+        else:
+            body = {
+                "model": self.model,
+                "query": query,
+                "documents": documents,
+                "top_n": len(documents),
+                "return_documents": False,
+            }
+            if self.instruct:
+                body["instruct"] = self.instruct
+
+        async with self._session.get().post(
+            self.rerank_url,
+            headers=reranker_bank_attribution_headers(),
+            json=body,
+        ) as response:
+            await raise_for_status(response)
+            payload = await response.json(content_type=None)
+
+        if self.native:
+            results = _DashScopeNativeResponse.model_validate(payload).output.results
+        else:
+            results = _DashScopeCompatibleResponse.model_validate(payload).results
+        scores = [0.0] * len(documents)
+        for item in results:
+            scores[item.index] = item.relevance_score
+        return scores
+
+
 class AlibabaCloudCrossEncoder(CrossEncoderModel):
     """
     Alibaba Cloud DashScope text reranking API.
 
-    Uses the Cohere-compatible /reranks endpoint, which is the standard interface
-    for qwen3-rerank. Authentication via HINDSIGHT_API_RERANKER_ALIBABA_API_KEY
-    (or DASHSCOPE_API_KEY as a fallback).
+    Talks to ``rerank_url``: by default the Cohere-compatible /reranks endpoint (qwen3-rerank),
+    or the native DashScope endpoint when the URL points at one (see DashScopeRerankClient).
+    Authentication via HINDSIGHT_API_RERANKER_ALIBABA_API_KEY.
     See: https://help.aliyun.com/zh/model-studio/text-rerank-api
     """
-
-    RERANK_URL = "https://dashscope.aliyuncs.com/compatible-api/v1/reranks"
 
     def __init__(
         self,
         api_key: str,
         model: str = DEFAULT_RERANKER_ALIBABA_MODEL,
         timeout: float = 60.0,
+        rerank_url: str = DEFAULT_RERANKER_ALIBABA_BASE_URL,
+        instruct: str | None = None,
     ):
         self.model = model
-        self._client = CohereCompatibleRerankClient(
+        self._client = DashScopeRerankClient(
             api_key=api_key,
             model=model,
-            rerank_url=self.RERANK_URL,
+            rerank_url=rerank_url,
             timeout=timeout,
-            include_return_documents=False,
+            instruct=instruct,
         )
 
     @property
@@ -2372,7 +2467,7 @@ def _create_cross_encoder_backend(member: RerankerMemberConfig) -> CrossEncoderM
             max_concurrent=member.tei_max_concurrent,
         )
     elif provider == "local":
-        return LocalSTCrossEncoder(
+        local = LocalSTCrossEncoder(
             model_name=member.local_model,
             max_concurrent=member.local_max_concurrent,
             force_cpu=member.local_force_cpu,
@@ -2382,6 +2477,14 @@ def _create_cross_encoder_backend(member: RerankerMemberConfig) -> CrossEncoderM
             batch_size=member.local_batch_size,
             timeout=member.local_timeout,
         )
+        from ..config import get_config
+
+        if not get_config().local_models_shared:
+            return local
+        # Imported here: shared_models imports this module.
+        from .shared_models import SharedLocalCrossEncoder
+
+        return SharedLocalCrossEncoder(local)
     elif provider == "cohere":
         api_key = member.cohere_api_key
         if not api_key:
@@ -2408,6 +2511,7 @@ def _create_cross_encoder_backend(member: RerankerMemberConfig) -> CrossEncoderM
             model=member.openrouter_model,
             base_url=member.openrouter_base_url,
             timeout=member.openrouter_timeout,
+            extra_body=member.openrouter_extra_body,
         )
     elif provider == "flashrank":
         return FlashRankCrossEncoder(
@@ -2508,6 +2612,8 @@ def _create_cross_encoder_backend(member: RerankerMemberConfig) -> CrossEncoderM
             api_key=api_key,
             model=member.alibaba_model,
             timeout=member.alibaba_timeout,
+            rerank_url=member.alibaba_base_url,
+            instruct=member.alibaba_instruct,
         )
     elif provider == "typesafe":
         logger.warning(

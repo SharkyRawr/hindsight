@@ -21,6 +21,7 @@ import json
 from datetime import datetime
 from typing import Any
 
+from ...db_utils import escape_like
 from ...search.tags import (
     TagGroup,
     TagsMatch,
@@ -30,7 +31,7 @@ from ...search.tags import (
     tag_filter_active,
 )
 from ...time_filter import MEMORY_TIME_FIELDS, build_time_clause
-from .graph import _entity_rows_for_units_sql, _ops_for
+from .graph import _entity_rows_for_units_sql, _ops_for, source_in_observation_scope_sql
 
 
 async def list_memory_units(
@@ -146,8 +147,8 @@ async def list_memory_units(
     if search_query:
         # Full-text search on text and context fields using ILIKE
         param_count += 1
-        query_conditions.append(f"(text ILIKE ${param_count} OR context ILIKE ${param_count})")
-        query_params.append(f"%{search_query}%")
+        query_conditions.append(f"(text ILIKE ${param_count} ESCAPE '!' OR context ILIKE ${param_count} ESCAPE '!')")
+        query_params.append(f"%{escape_like(search_query)}%")
 
     if consolidation_state:
         # Named apart from `state`, which the engine method used to shadow here;
@@ -477,8 +478,8 @@ async def list_entities(
     if search:
         # Substring match, same ILIKE shape entity lookup uses elsewhere. Applied
         # to the count too, so the UI pages over the filtered set.
-        params.append(f"%{search}%")
-        conditions.append(f"canonical_name ILIKE ${len(params)}")
+        params.append(f"%{escape_like(search)}%")
+        conditions.append(f"canonical_name ILIKE ${len(params)} ESCAPE '!'")
     where_clause = " AND ".join(conditions)
 
     # Get total count
@@ -551,7 +552,9 @@ def visible_entity_mentions_sql(fq_table, ops, tag_clause_sql: str, few_entities
     ``unit_entities``; an observation with no direct rows inherits its source memories'
     entities (``source_memory_ids`` on PG, the ``observation_sources`` junction on
     Oracle), the same rule :func:`_entity_rows_for_units_sql` applies when a memory is
-    rendered. Without it, an entity only observations mention would vanish under a filter.
+    rendered — including that only sources inside the observation's scope count
+    (:func:`source_in_observation_scope_sql`). Without it, an entity only observations
+    mention would vanish under a filter.
 
     ``seen_at`` is the per-memory date retain stamps on the entity — ``occurred_start``,
     falling back to ``mentioned_at`` (``event_date`` as a last resort, it is never null).
@@ -571,9 +574,10 @@ def visible_entity_mentions_sql(fq_table, ops, tag_clause_sql: str, few_entities
     entities it wants.
     """
     ue = fq_table("unit_entities")
+    mu = fq_table("memory_units")
     sources = "" if ops.uses_observation_sources_table else ", source_memory_ids"
     visible = f"""(
-            SELECT id, fact_type, COALESCE(occurred_start, mentioned_at, event_date) AS seen_at{sources}
+            SELECT id, fact_type, tags, COALESCE(occurred_start, mentioned_at, event_date) AS seen_at{sources}
             FROM {fq_table("memory_units")}
             WHERE bank_id = $1 {tag_clause_sql}
         )"""
@@ -581,12 +585,15 @@ def visible_entity_mentions_sql(fq_table, ops, tag_clause_sql: str, few_entities
         sources_join = (
             f"FROM {visible} vu "
             f"JOIN {fq_table('observation_sources')} os ON os.observation_id = vu.id "
+            f"JOIN {mu} src ON src.id = os.source_id "
             f"JOIN {ue} src_ue ON src_ue.unit_id = os.source_id"
         )
     else:
         sources_join = (
             f"FROM {visible} vu "
-            f"CROSS JOIN LATERAL unnest(vu.source_memory_ids) AS src_id JOIN {ue} src_ue ON src_ue.unit_id = src_id"
+            f"CROSS JOIN LATERAL unnest(vu.source_memory_ids) AS src_id "
+            f"JOIN {mu} src ON src.id = src_id "
+            f"JOIN {ue} src_ue ON src_ue.unit_id = src_id"
         )
 
     def mentions_sql(gate: str = "1 = 1", narrow: bool = False) -> str:
@@ -613,6 +620,7 @@ def visible_entity_mentions_sql(fq_table, ops, tag_clause_sql: str, few_entities
         {sources_join}
         WHERE {gate}
           AND vu.fact_type = 'observation'
+          AND {source_in_observation_scope_sql(ops, "vu", "src")}
           AND NOT EXISTS (SELECT 1 FROM {ue} d WHERE d.unit_id = vu.id)
           {only("src_ue.entity_id")}
           {cites}
@@ -678,8 +686,8 @@ async def _list_entities_tag_filtered(
     search_clause = ""
     matching_ids_sql = None
     if search:
-        params.append(f"%{search}%")
-        search_clause = f"AND canonical_name ILIKE ${len(params)}"
+        params.append(f"%{escape_like(search)}%")
+        search_clause = f"AND canonical_name ILIKE ${len(params)} ESCAPE '!'"
         # Count only the entities the name matches, not every entity in scope.
         matching_ids_sql = f"SELECT id FROM {fq_table('entities')} WHERE bank_id = $1 {search_clause}"
     # The stats are aggregated first and joined after, rather than grouping the

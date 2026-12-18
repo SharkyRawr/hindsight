@@ -2,7 +2,6 @@
 
 from hindsight_api.engine.prompt_utils import (
     default_language_section,
-    escape_for_prompt,
     output_language_directive,
 )
 
@@ -58,7 +57,7 @@ def build_mission_section(observations_mission: str | None) -> str:
     blocks both called "Mission" — the setting's, and the built-in gap that this
     ``## MISSION`` heading names too.
     """
-    return f"## MISSION\n\n{escape_for_prompt(observations_mission or _DEFAULT_MISSION)}"
+    return f"## MISSION\n\n{observations_mission or _DEFAULT_MISSION}"
 
 
 def build_timezone_section(timezone_name: str | None) -> str:
@@ -89,12 +88,14 @@ def build_consolidation_input(
     mission_section = f"{build_mission_section(observations_mission)}\n\n"
     capacity_section = ""
     if observation_capacity_note:
-        capacity_section = f"## CAPACITY CONSTRAINT\n\n{escape_for_prompt(observation_capacity_note)}\n\n"
+        capacity_section = f"## CAPACITY CONSTRAINT\n\n{observation_capacity_note}\n\n"
     # _SPLIT_INPUT_SECTION omits the stable observation-format explanation (now in
     # the cached system prefix) — only the variable facts/observations remain.
     time_section = f"{build_timezone_section(timezone_name)}\n\n"
-    template = mission_section + capacity_section + time_section + _SPLIT_INPUT_SECTION
-    return template.format(facts_text=facts_text, observations_text=observations_text)
+    # Only the fixed INPUT section is a template. The bank's text is joined on after it is
+    # filled, never formatted, so any braces in it reach the model exactly as written (#7688).
+    input_section = _SPLIT_INPUT_SECTION.format(facts_text=facts_text, observations_text=observations_text)
+    return mission_section + capacity_section + time_section + input_section
 
 
 # The consolidation prompt, written for small models (gemma-4). It replaced a prompt that asked
@@ -108,7 +109,9 @@ def build_consolidation_input(
 # and updates directly, gemma-4 had closed the updates array after the
 # first stale observation, merged facets into one sentence, and changed a lookalike's value. The
 # code turns the entries into actions (consolidator._FactBatchResponse.to_actions) and does what
-# gemma-4 got wrong both ways: it compares the times itself (`(stated after this fact)`).
+# gemma-4 got wrong both ways: it compares the times itself. The model judges only what a fact says;
+# told which observations were stated after a fact, it filed an older fact that said the same as a
+# later observation as that observation's earlier state (#7302).
 # "A name a word apart is a DIFFERENT subject" also split one person in two: "Marta" was judged
 # unrelated to "Marta Ruiz", and each later restatement updated one copy or the other (#7061).
 # The rule now says a person called by part of their name is the same person; worded for any
@@ -138,14 +141,12 @@ For each fact:
      - `"ends"`: the fact makes the observation no longer true as written — an item was sold, a tool retired, the observation is shown to be wrong, a member left a group, or someone left an employer: then EVERYTHING that was true only because of it ends too — their role there, their team there, their tenure there, their commute to its office.
    - `observation_text`: for repeats, changes or ends, the observation's text copied exactly. Unrelated → leave it out.
    - `text`: for changes or ends only, the observation after this fact. Unrelated or repeats → leave it out.
-     - the observation is marked `(stated after this fact)` or `"newer_than_input_facts": true` → the fact is older news: effect `"changes"` with `text` empty. The observation stays the current value, and the fact is added to it as its earlier state for you.
      - changes → the new value; you may keep the old one as history ("The billing-gateway service is owned by team Nimbus; earlier by team Atlas."). A vague reference → the same sentence with the value filled in ("Lena plans to move back to Sweden next spring.").
      - ends, for a group or list → it goes on, present tense, naming the members who REMAIN, then who left ("The rotation is Ana, Ben and Dev; Cleo left it on 3 May 2025.").
      - ends, anything else → the past tense with the date, keeping what it said ("Alice commuted to the Google office in Zurich until she left Google in April 2026."). Shown to be wrong → say it was wrong and what is true.
 5. `adds`: does the fact say anything that none of the observations you marked repeats, changes or ends already says? `"yes"` or `"no"`. A fact that only repeats an observation is "no".
 6. `new`: when `adds` is "yes", one sentence per facet the fact states that no existing observation already says. Write what the fact says, as stated:
    - Never calculate. "The user has 2 dogs" + "the user has a dog named Rex" → new "The user has a dog named Rex"; the count observation is "unrelated" and stays 2.
-   - Empty when the fact changes an observation marked `(stated after this fact)`: its content is that observation's earlier state.
 7. `same_as_fact`: when this fact says the same as an EARLIER fact of this batch that already has a `new` observation, that fact's id — and leave `new` empty — even when the two name the subject differently ("Priya", "P. Shah", "Priya Shah"). Otherwise null.
 
 A lasting fact must end up somewhere: an existing observation it repeats, changes or ends, or `new`. Otherwise it is lost.
@@ -154,13 +155,11 @@ A lasting fact must end up somewhere: an existing observation it repeats, change
 
 # Facts are handed over in processing order, which is not the order things happened: imports and
 # backfills deliver old conversations late. Small models read the batch as the latest news and let
-# an older rule overwrite its newer amendment (#5938), and they compare dates badly, so the code
-# makes the comparison and marks it; this section says what a mark means.
+# an older rule overwrite its newer amendment (#5938). Between a fact and an existing observation
+# the code compares the times itself (consolidator._FactBatchResponse.to_actions).
 _TIME_RULE = """## TIME
 
 Facts are NOT given in the order they happened: old conversations are imported late. What counts is when something was stated: `mentioned_at` (and `occurred_start` / `occurred_end` for when it happened). The most recently stated value is the current one — not the fact processed last, and not the one worded "now", "new", "amended" or "was updated": an older fact describing a change describes an EARLIER state.
-
-The comparison is done for you: in a fact's `closest existing observations`, the ones stated after that fact are marked `(stated after this fact)`, and an observation stated after every new fact carries `"newer_than_input_facts": true` — both mean the fact is older news for it. Among a fact's closest observations, unmarked means the fact is the more recent.
 
 The new facts are listed oldest first. When two new facts disagree about the same thing, the LATER one in the list is current: the earlier one's `new` sentence says it as the earlier state ("Before 21 October 2026, small overages were not waived."), never as the current rule. An older fact is still recorded, as the earlier state — never dropped."""
 
@@ -179,7 +178,7 @@ New facts:
   [F4] The user has a dog named Rex. (mentioned_at=2025-05-10)
     closest existing observations: O4
   [F5] The user said their favorite framework is now React. (mentioned_at=2025-05-10)
-    closest existing observations: O5 (stated after this fact)
+    closest existing observations: O5
   [F6] ledger-sink is listening on port 8444. (mentioned_at=2025-05-11)
 
 Existing observations:
@@ -187,7 +186,7 @@ Existing observations:
   {{"id": "O2", "text": "The on-call rotation is Ana, Ben, Cleo and Dev.", "mentioned_at": "2025-04-01"}}
   {{"id": "O3", "text": "Cleo is on call on Mondays.", "mentioned_at": "2025-04-01"}}
   {{"id": "O4", "text": "The user has 2 dogs.", "mentioned_at": "2025-04-01"}}
-  {{"id": "O5", "text": "The user's favorite framework is Svelte.", "mentioned_at": "2025-06-01", "newer_than_input_facts": true}}
+  {{"id": "O5", "text": "The user's favorite framework is Svelte.", "mentioned_at": "2025-06-01"}}
   {{"id": "O6", "text": "Cleo lives in Lisbon.", "mentioned_at": "2025-04-01"}}
 
 Output:
@@ -206,19 +205,18 @@ Output:
       {{"observation_id": "O4", "observation_about": "the user's dogs", "effect": "unrelated"}}],
     "adds": "yes", "new": ["The user has a dog named Rex."], "same_as_fact": null}},
   {{"fact_id": "F5", "about": "the user's favorite framework", "kind": "lasting", "existing": [
-      {{"observation_id": "O5", "observation_about": "the user's favorite framework", "effect": "changes", "observation_text": "The user's favorite framework is Svelte.", "text": ""}}],
+      {{"observation_id": "O5", "observation_about": "the user's favorite framework", "effect": "changes", "observation_text": "The user's favorite framework is Svelte.", "text": "The user's favorite framework is React."}}],
     "adds": "no", "new": [], "same_as_fact": null}},
   {{"fact_id": "F6", "about": "ledger-sink", "kind": "lasting", "existing": [], "adds": "no", "new": [], "same_as_fact": "F1"}}
 ],
 "deletes": []}}
 
-Why: O1, F1's closest, is about billing-sink, not ledger-sink: unrelated. The rotation's membership (O2) and Cleo's Mondays (O3) end; O3 was not among the closest but mentions Cleo, so it is found by scanning. Cleo's city (O6), a closest one, is another facet: unrelated. The dog count (O4) is not touched by a named dog: unrelated. Svelte was stated after React, so F5 changes O5 with no text: Svelte stays the favorite and F5 is added as its earlier state. F6 has no closest observations and repeats F1.
+Why: O1, F1's closest, is about billing-sink, not ledger-sink: unrelated. The rotation's membership (O2) and Cleo's Mondays (O3) end; O3 was not among the closest but mentions Cleo, so it is found by scanning. Cleo's city (O6), a closest one, is another facet: unrelated. The dog count (O4) is not touched by a named dog: unrelated. F5 names another favorite than O5: it changes O5. F6 has no closest observations and repeats F1.
 
 ### Text rules
 
 - Clean prose. Never copy metadata into the text (`mentioned_at=...`, uuids, "Involving:" labels).
 - Do NOT include `tags` — handled automatically."""
-
 
 _INPUT_FORMAT = f"""## INPUT FORMAT
 
@@ -230,7 +228,7 @@ Oldest first, one per line, formatted as `[id] fact text (temporal fields)`:
 - `[id]`: the fact's identifier (`F1`, `F2`, …) — copy it into `fact_id`
 - `occurred_start` / `occurred_end`: when the described event happened
 - `mentioned_at`: when the fact was stated — its recency, NOT when it was added to memory
-- `closest existing observations` (next line, when any): the ids of the existing observations most similar to this fact, best first, those stated after the fact marked `(stated after this fact)`. Ranked by similarity only: a lookalike name ranks close too.
+- `closest existing observations` (next line, when any): the ids of the existing observations most similar to this fact, best first. Ranked by similarity only: a lookalike name ranks close too.
 
 ### Existing observations
 
@@ -255,6 +253,8 @@ def build_consolidation_system_prompt(llm_output_language: str | None = None) ->
         f"{_TIME_RULE}\n\n"
         f"{_RULES}\n\n"
         f"{_INPUT_FORMAT}\n\n"
-        f"{_OUTPUT_SECTION}" + output_language_directive(llm_output_language)
+        f"{_OUTPUT_SECTION}"
     )
-    return template.format()
+    # The directive is joined on after the template is filled, so the configured language
+    # is plain text and never read as a template.
+    return template.format() + output_language_directive(llm_output_language)

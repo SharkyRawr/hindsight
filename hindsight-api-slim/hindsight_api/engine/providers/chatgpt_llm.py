@@ -184,6 +184,8 @@ class ChatGPTLLM(OpenAIResponsesLLM):
             reasoning_effort=reasoning_effort,
             timeout=timeout,
             extra_body=extra_body,
+            cache_affinity=kwargs.get("cache_affinity"),
+            cache_affinity_header=kwargs.get("cache_affinity_header"),
         )
         # Drop the OpenAI-Organization / OpenAI-Project headers the SDK would add from
         # OPENAI_ORG_ID / OPENAI_PROJECT_ID: those name an API-key org, not this grant.

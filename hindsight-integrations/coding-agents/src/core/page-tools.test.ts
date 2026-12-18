@@ -155,9 +155,8 @@ describe("buildPageTools", () => {
           name: "Uploader guide",
           source_query: "How do uploads recover from failures?",
           snippet: "Uploads retry with backoff…",
-          score: 0.031,
         },
-        { id: "p2", name: "Auth notes", snippet: "Tokens rotate daily.", score: 0.012 },
+        { id: "p2", name: "Auth notes", snippet: "Tokens rotate daily." },
       ]),
     });
     const tools = buildPageTools(client, "repo-a");
@@ -186,7 +185,9 @@ describe("buildPageTools", () => {
 
   it("hindsight_search_pages adds toolGuideExtra after the crediting note (#4791)", async () => {
     const extra = "Memory is a past record: verify it against the code first.";
-    const client = stubClient({ searchPages: vi.fn(async () => []) });
+    const client = stubClient({
+      searchPages: vi.fn(async () => [{ id: "p1", name: "Notes", snippet: "…" }]),
+    });
     const tool = findTool(
       buildPageTools(client, "repo-a", { toolGuideExtra: extra }),
       "hindsight_search_pages"
@@ -198,6 +199,20 @@ describe("buildPageTools", () => {
     expect(crediting).not.toContain(extra);
     expect(tool.description).toContain("From Hindsight memory");
     expect(tool.description.endsWith(extra)).toBe(true);
+  });
+
+  it("hindsight_search_pages says plainly when no page is relevant", async () => {
+    const client = stubClient({ searchPages: vi.fn(async () => []) });
+    const tool = findTool(buildPageTools(client, "repo-a"), "hindsight_search_pages");
+    const result = await tool.handler({ query: "x" });
+    expect(result.isError).toBeFalsy();
+    const payload = JSON.parse(result.content[0].text);
+    expect(payload.pages).toEqual([]);
+    expect(payload.message).toContain("No relevant page");
+    // Nothing to credit: no crediting rule rides an empty result.
+    expect(payload.crediting).toBeUndefined();
+    // The description matches: an empty list is an answer, not a broken search (#5721).
+    expect(tool.description).toContain("an empty list means no page covers it");
   });
 
   it("hindsight_search_pages returns isError:true when the server search throws", async () => {

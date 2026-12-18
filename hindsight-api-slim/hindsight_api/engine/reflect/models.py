@@ -28,7 +28,6 @@ class ReflectAction(BaseModel):
     query: str | None = Field(default=None, description="Search query for recall")
     max_tokens: int | None = Field(default=None, description="Max tokens for recall results (default 2048)")
     memory_ids: list[str] | None = Field(default=None, description="Memory unit IDs for expand (batched)")
-    depth: Literal["chunk", "document"] | None = Field(default=None, description="Expansion depth for expand")
     observation_sections: list[ObservationSection] | None = Field(
         default=None, description="Observation sections for done action (when output_mode=observations)"
     )
@@ -151,6 +150,9 @@ class ReflectAgentResult(BaseModel):
     """Result from the reflect agent."""
 
     text: str = Field(description="Final answer text")
+    abstained: bool = Field(
+        default=False, description="The caller allowed no answer, and what was retrieved did not answer it"
+    )
     document: StructuredDocument | None = Field(
         default=None,
         description=(

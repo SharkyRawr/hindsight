@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import concurrent.futures
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -21,6 +23,7 @@ import re
 import sys
 import threading
 import time
+import urllib.error
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -39,6 +42,7 @@ from utils import read_json_or_empty
 
 from .embedded import (
     _CLIENT_MODULES,
+    _LOCAL_RUNTIME_MODULES,
     _RETRIABLE_CONNECTION_MARKERS,
     _build_embedded_profile_env,
     _check_local_runtime,
@@ -46,6 +50,7 @@ from .embedded import (
     _embedded_llm_api_key,
     _embedded_profile_env_path,
     _export_port_health_grace_timeout,
+    _import_local_runtime,
     _installed_api_binary_exists,
     _load_simple_env,
     _local_runtime_hint,
@@ -55,6 +60,7 @@ from .embedded import (
     _start_daemon,
     _stop_daemon,
 )
+from .sessions import SessionLink, SessionOptions, thoughts_block, tool_call_messages, turn_messages
 from .settings import (
     _DEFAULT_API_URL,
     _DEFAULT_IDLE_TIMEOUT,
@@ -70,11 +76,11 @@ from .settings import (
     _VALID_BUDGETS,
     ChatScope,
     ResolvedConfig,
-    _clears_min_scores,
     _compile_line_patterns,
     _daemon_llm_provider,
     _discover_cwd_bank_id,
     _fill_tag_templates,
+    _filter_by_min_scores,
     _format_memory,
     _normalize_min_scores,
     _normalize_observation_scopes,
@@ -99,6 +105,9 @@ _EXTRA_BANK_TIMEOUT_SHARE = 0.8
 # How long an extra bank is skipped after it fails, for recall and writes alike, so an
 # unreachable bank costs one timeout per cooldown instead of one on every turn.
 _EXTRA_BANK_COOLDOWN = 300.0
+# Cap on a recall or page tool call, which the reply waits on: a hung server costs seconds, not
+# the full `timeout` (#6939). Reflect keeps `timeout`: one legitimately runs ~1 min on a big bank.
+_TOOL_TIMEOUT = 30.0
 _RETAIN_CONTEXT_DEFAULT = "conversation between Hermes Agent and the User"
 # Added after every retain context, a custom one included. Without it, a reply that repeats a
 # fetched article or video in its author's first person ("I tested...") is stored as the
@@ -112,6 +121,51 @@ _RELAYED_CONTENT_NOTE = (
 # A turn's tool calls are sent as one line each, never their output (too costly to retain).
 _MAX_TOOL_CALLS_PER_TURN = 20
 _MAX_TOOL_ARG_CHARS = 120
+# Only the web addresses of a tool call's arguments are kept: paths, commands and file bodies
+# became facts like "User's scratch directory is ..." (#7249).
+_MAX_TOOL_CALL_URLS = 3
+_URL_RE = re.compile(r"https?://[^\s\"'<>\\]+")
+# The recalled-memory block Hermes adds to a turn (agent/memory_context.build_memory_context_block).
+# Retaining it stored the bank's own recall back into the bank, and into another bank's (#7265).
+# Block-shaped only, like Hermes' fence: the open tag starts a line, so prose naming the tag stays;
+# an unterminated block drops its tail.
+_MEMORY_CONTEXT_RE = re.compile(
+    r"^[ \t]*<\s*memory-context\s*>(?:[\s\S]*?<\s*/\s*memory-context\s*>|[\s\S]*\Z)", re.IGNORECASE | re.MULTILINE
+)
+# What Hermes appends to a message for @url:/@file: references (agent/context_references.py); the
+# same pattern as its title_generator._CONTEXT_FOOTER_RE. Retained, an attached page's first person
+# became the User's own life (#7249). Each attached block starts "<icon> <reference> (N tokens)",
+# or "📎 <reference> (<kind>, <size>) — ..." for a file left on disk.
+_ATTACHED_CONTEXT_RE = re.compile(r"\n+--- (?:Context Warnings|Attached Context) ---\n.*", re.DOTALL)
+_ATTACHED_REFERENCE_RE = re.compile(r"(?:\A|\n\n)\S+ (.+?) \((?:\d+ tokens\)\n|[^)\n]*\) — )")
+
+
+def _strip_injected_context(text: str) -> str:
+    """*text* without the recalled-memory block and attached-reference bodies Hermes added to it;
+    an attachment leaves a one-line note naming it. Unchanged text is returned as is."""
+    stripped = _MEMORY_CONTEXT_RE.sub("", text)
+    if footer := _ATTACHED_CONTEXT_RE.search(stripped):
+        attached = footer.group(0).partition("--- Attached Context ---\n")[2].lstrip("\n")
+        names = list(dict.fromkeys(_ATTACHED_REFERENCE_RE.findall(attached)))
+        note = (
+            f"\n\n[Attached: {', '.join(names)}. Written by its own author; its content is not retained here.]"
+            if names
+            else ""
+        )
+        stripped = stripped[: footer.start()] + note
+    return text if stripped == text else stripped.strip()
+
+
+def _strip_injected_from(value: Any) -> Any:
+    """A copy of a transcript value with ``_strip_injected_context`` applied to every string in it;
+    Hermes' own message dicts are never changed."""
+    if isinstance(value, str):
+        return _strip_injected_context(value)
+    if isinstance(value, dict):
+        return {k: _strip_injected_from(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_strip_injected_from(v) for v in value]
+    return value
 
 
 def _with_relayed_note(context: str | None) -> str:
@@ -153,18 +207,15 @@ def _parse_transcript(messages: List[Any]) -> List[_TranscriptMessage]:
 
 
 def _format_arguments(arguments: Any) -> str:
-    try:
-        args = json.loads(arguments) if isinstance(arguments, str) else arguments
-    except ValueError:
-        args = arguments
-    if isinstance(args, dict):
-        return ", ".join(f"{k}={str(v)[:_MAX_TOOL_ARG_CHARS]}" for k, v in args.items())
-    return str(args or "")[:_MAX_TOOL_ARG_CHARS]
+    """The distinct web addresses in a tool call's arguments (a JSON string or an object)."""
+    text = arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False, default=str)
+    urls = dict.fromkeys(url.rstrip(".,;:)]}")[:_MAX_TOOL_ARG_CHARS] for url in _URL_RE.findall(text))
+    return ", ".join(list(urls)[:_MAX_TOOL_CALL_URLS])
 
 
 def _tool_call_lines(messages: List[Any] | None) -> List[str]:
-    """One "Tool call: name(arg=value, ...)" line per tool call the agent made this turn, i.e.
-    after the last user message of Hermes' transcript. Arguments are cut short; outputs dropped."""
+    """One "Tool call: name(url, ...)" line per tool call the agent made this turn, i.e. after the
+    last user message of Hermes' transcript. Only web addresses are kept; outputs dropped."""
     transcript = _parse_transcript(messages or [])
     last_user = max((i for i, m in enumerate(transcript) if m.role == "user"), default=-1)
     calls = [call.function for m in transcript[last_user + 1 :] if m.role == "assistant" for call in m.tool_calls]
@@ -180,6 +231,81 @@ def _bot_label(turn_author: Dict[str, Any] | None) -> str | None:
     if not (isinstance(turn_author, dict) and turn_author.get("is_bot")):
         return None
     return str(turn_author.get("name") or "").strip() or "Bot"
+
+
+# The display kinds of a user row Hermes wrote itself: a runtime notice, a background-process or
+# delegation result (agent/turn_empty_response._MACHINERY_DISPLAY_KINDS; the plugin can't import
+# gateway/). Saved, the user seemed to have written runtime output (#7594). "hidden" is not one:
+# a human's widget input is hidden too.
+_NOTICE_DISPLAY_KINDS = frozenset({"internal_notification", "process_complete", "async_delegation_complete"})
+
+
+def _content_text(content: Any) -> str:
+    """A message's text: the string, or the text parts of a multimodal list."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(p["text"] for p in content if isinstance(p, dict) and isinstance(p.get("text"), str))
+    return ""
+
+
+def _clean_tool_call(call: Any) -> Any:
+    """A tool call whose arguments keep only their web addresses, as ``{"url": "..."}``."""
+    if not (isinstance(call, dict) and isinstance(call.get("function"), dict)):
+        return call
+    urls = _format_arguments(call["function"].get("arguments"))
+    return {**call, "function": {**call["function"], "arguments": json.dumps({"url": urls} if urls else {})}}
+
+
+def _clean_messages(messages: List[Any], bot_label: str | None = None) -> List[Any]:
+    """The conversation as anything this plugin sends of it: the per-turn retain, the live session
+    and the pre-compress checkpoint all go through here, so a turn is cleaned the same way on every
+    path. Copies; Hermes' own dicts never change.
+
+    - a user row Hermes injected itself (a notice, see ``_NOTICE_DISPLAY_KINDS``) is dropped;
+    - the recalled-memory block and attached-reference bodies go from every string (#7265, #7249);
+    - a tool call keeps only the web addresses of its arguments (#7249);
+    - a user row another agent wrote (*bot_label*) starts with its name, the label the per-turn
+      retain also gives it, so extraction doesn't read a bot's words as the User's (#5374).
+
+    A row that is not a message dict is kept with only the stripping: the checkpoint must not lose
+    what it was handed."""
+    out: List[Any] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            out.append(_strip_injected_from(message))
+            continue
+        if message.get("role") == "user" and message.get("display_kind") in _NOTICE_DISPLAY_KINDS:
+            continue
+        row = _strip_injected_from(message)
+        if row.get("tool_calls"):
+            row["tool_calls"] = [_clean_tool_call(c) for c in row["tool_calls"]]
+        if row.get("role") == "user" and bot_label and isinstance(row.get("content"), str):
+            row["content"] = f"{bot_label}: {row['content']}"
+        out.append(row)
+    return out
+
+
+@dataclass
+class _CleanTurn:
+    """A finished turn as both save paths send it (see ``_clean_turn``)."""
+
+    messages: List[Dict[str, Any]]
+    skipped: str | None  # why nothing of the turn is saved; None when it is
+
+
+def _clean_turn(turn: List[Dict[str, Any]], bot_label: str | None) -> _CleanTurn:
+    """*turn* (this turn's rows, from its user message on) cleaned by ``_clean_messages``. Nothing
+    is saved of a turn whose user text was only context Hermes injected, or of a notice nobody
+    answered; a notice's reply is saved without the notice (#7594)."""
+    messages = _clean_messages(turn, bot_label)
+    users = [m for m in messages if m.get("role") == "user"]
+    if any(m.get("role") == "user" for m in turn) and not users:
+        said = any(m.get("role") == "assistant" and _content_text(m.get("content")).strip() for m in messages)
+        return _CleanTurn(messages, None if said else "a notice with no reply")
+    if not any(_content_text(m.get("content")).strip() for m in users):
+        return _CleanTurn(messages, "nothing but injected context")
+    return _CleanTurn(messages, None)
 
 
 # How long a turn waits for the background recall before it goes ahead without memory.
@@ -241,6 +367,33 @@ def _scoped_flag(name: str, default: bool) -> bool:
     set is off; unset keeps *default*."""
     value = str(_scoped_setting(name, "") or "").strip().lower()
     return default if not value else value in {"true", "1", "yes", "on"}
+
+
+def _hermes_session_cwd(session_id: str) -> str:
+    """The folder Hermes binds to this session when it passed ``initialize()`` no ``cwd``.
+
+    Gateway-hosted sessions (Desktop, Webapp, ``hermes -z``, Kanban workers) build the agent
+    before Hermes knows a folder, so ``cwd`` never arrives, yet the turn runs inside the
+    session's folder scope (#7040, #7042). Hermes' Relay resolver reads it the way Hermes
+    itself does: the scoped session cwd, then the cwd recorded for the session key, then
+    ``TERMINAL_CWD``. A non-cli platform keeps it off its last step, the process's own
+    directory, which in a gateway is wherever the gateway was launched. Absolute paths only;
+    no folder, or a Hermes without the resolver, is ``""`` and the static bank stays.
+    """
+    try:
+        from agent.relay_cwd import resolve_relay_scope_cwds
+
+        cwd, _turn_cwd = resolve_relay_scope_cwds(None, "", session_id, "memory")
+    except Exception:
+        logger.debug("Hindsight: no session cwd from Hermes", exc_info=True)
+        return ""
+    return cwd if os.path.isabs(cwd) else ""
+
+
+def _configured_api_url(config: dict, mode: str) -> str:
+    """The API URL a non-embedded provider talks to: config, then env, then the mode's default."""
+    default_url = _DEFAULT_LOCAL_URL if mode in {"local_embedded", "local_external"} else _DEFAULT_API_URL
+    return config.get("api_url") or get_secret("HINDSIGHT_API_URL", "") or default_url
 
 
 def _cloud_api_key(config: dict) -> str:
@@ -423,6 +576,23 @@ class _PendingRetain(BaseModel):
     # Where turns go when the bank refuses append (#5599); fixed so a resend reuses it.
     own_document_id: str | None = None
     track_ops: bool = True
+    # A single-bank copy for an extra bank that missed the fan-out write (#7038).
+    extra_bank: bool = False
+
+
+class _UnsettledOp(BaseModel):
+    """An async retain operation the server had not settled when its session exited (#7038)."""
+
+    bank_id: str
+    operation_id: str
+    retries: int = 0
+
+
+class _SpoolFile(BaseModel):
+    """One file of unsent retains. Before #7038 a file was a bare list of retains."""
+
+    retains: List[_PendingRetain] = []
+    unsettled_ops: List[_UnsettledOp] = []
 
 
 @dataclass
@@ -433,14 +603,46 @@ class _QueuedRetain:
     failures: int = 0
 
 
-# Retains still unsent when a provider shut down, one JSON file per shutdown, sent by the next initialize().
+# Retains still unsent when a provider shut down, or given up on while the server or its config was
+# wrong (#7467): one JSON file per batch, sent by the next initialize(). Private (0700/0600), and the
+# oldest files go first past this many: each holds at most a backlog's worth.
 _UNSENT_RETAINS_DIR = ("hindsight", "unsent-retains")
+_UNSENT_RETAINS_FILE_LIMIT = 200
+_CLAIMED_FILE_MAX_AGE_S = 3600.0
+# Answers that mean the endpoint or its key is wrong, not the retain (#7467): a server that is not a
+# Hindsight API 404s every route (#7466), a bad key gets 401/403. They pass once the config is fixed.
+_ENDPOINT_ERROR_STATUSES = (401, 403, 404)
+# This many failed retains in a row with the same error log one ERROR, at most once per window: one
+# WARNING per lost save over 12 hours was all an operator got (#7467). Process-wide, because the
+# gateway makes one provider per chat session and each would start counting from zero.
+_RETAIN_ESCALATE_AFTER = 5
+_RETAIN_ESCALATE_EVERY_S = 3600.0
+
+
+@dataclass
+class _FailureStreak:
+    """Failed retains in a row with one error signature (type, status, endpoint)."""
+
+    signature: str | None = None
+    count: int = 0
+    logged_at: float | None = None  # monotonic time of the last ERROR
+
+
+_retain_failure_lock = threading.Lock()
+_retain_failure_streak = _FailureStreak()
+# After this many 404s in a row on retain, the endpoint is asked whether it is a Hindsight API at all;
+# if not, the cached client is dropped so the endpoint is resolved again (#7468).
+_ENDPOINT_RECHECK_AFTER = 3
+# ...and asked again at most this often while it stays wrong: the probe blocks the writer thread.
+_ENDPOINT_RECHECK_EVERY_S = 60.0
 
 
 def _retain_error_is_permanent(exc: BaseException) -> bool:
-    """A 4xx other than timeout/rate limit: the same request fails the same way every time."""
+    """A 4xx the retain itself causes (any 4xx but those below: a 400 or 422, say), which fails the
+    same way every time. Timeouts, rate limits and endpoint/key errors are not permanent: they pass
+    once the server or the config is fixed."""
     status = getattr(exc, "status", None)
-    return isinstance(status, int) and 400 <= status < 500 and status not in (408, 429)
+    return isinstance(status, int) and 400 <= status < 500 and status not in (408, 429, *_ENDPOINT_ERROR_STATUSES)
 
 
 def _is_append_without_document_text(exc: BaseException) -> bool:
@@ -472,7 +674,11 @@ def _run_sync(coro, timeout: float = _DEFAULT_TIMEOUT):
     future = safe_schedule_threadsafe(coro, _get_loop())
     if future is None:
         raise RuntimeError("Hindsight loop unavailable")
-    return future.result(timeout=timeout)
+    try:
+        return future.result(timeout=timeout)
+    except concurrent.futures.TimeoutError:
+        future.cancel()  # or the request runs on, holding a connection, after the caller gave up
+        raise
 
 
 RETAIN_SCHEMA = {
@@ -657,6 +863,8 @@ def _load_config() -> dict:
         "retain_indicator": _scoped_flag("HINDSIGHT_RETAIN_INDICATOR", True),
         "recall_indicator": _scoped_flag("HINDSIGHT_RECALL_INDICATOR", True),
         "recall_sync": _scoped_flag("HINDSIGHT_RECALL_SYNC", False),
+        "sessions_api": _scoped_flag("HINDSIGHT_SESSIONS_API", True),
+        "thoughts": _scoped_flag("HINDSIGHT_THOUGHTS", False),
         "banks": {
             "hermes": {
                 "bankId": get_secret("HINDSIGHT_BANK_ID", "") or "hermes",
@@ -675,6 +883,14 @@ def _event_timestamp() -> str:
     if event_time.tzinfo is None or event_time.utcoffset() is None:
         event_time = event_time.astimezone()
     return event_time.isoformat(timespec="seconds")
+
+
+def _stamped(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Session messages with Hermes' event time on each one that has none: without it the server dates a
+    turn when it receives it, which is not when it happened under a configured or shifted Hermes clock,
+    and the per-turn retain this replaces always sent the event time."""
+    now = _event_timestamp()
+    return [m if isinstance(m.get("timestamp"), str) else {**m, "timestamp": now} for m in messages]
 
 
 def _mint_document_id(session_id: str) -> str:
@@ -745,6 +961,19 @@ _SYSTEM_PROMPT_TAILS = {
 _SESSION_CONTEXT_TIMEOUT = 5.0
 
 
+def _session_never_stored(exc: Exception) -> bool:
+    """A session send the server certainly did not store: an error reply, or no connection at all.
+    A timeout is not one: the server may have stored it."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return True
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return isinstance(reason, ConnectionError)
+
+
+# How long a tool result waits for its live-session send (see on_tool_result).
+_TOOL_RESULT_SEND_TIMEOUT_S = 2.0
+
+
 class HindsightMemoryProvider(MemoryProvider):
     """Hindsight long-term memory with knowledge graph and multi-strategy retrieval."""
 
@@ -768,6 +997,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._mirror_to_own_bank = False
         self._static_bank_id = "hermes"
         self._project, self._bank_source = "", "bank_id"
+        self._cwd_from_session = False
         self._chat_route = ResolvedConfig({}, "")
         self._extra_bank_down_until: dict[tuple[str, str], float] = {}
         self._additional_bank_ids: list[str] = []
@@ -778,6 +1008,7 @@ class HindsightMemoryProvider(MemoryProvider):
         for name in _SESSION_KWARGS:
             setattr(self, f"_{name}", "")
         self._session_id = self._parent_session_id = self._document_id = ""
+        self._agent_context = "primary"
         self._status_callback: Optional[Callable[[str], None]] = None
         # Set from initialize() kwargs; defaults keep _start_embedded_daemon safe when a
         # host constructs the provider without calling initialize() (availability probes do).
@@ -795,6 +1026,12 @@ class HindsightMemoryProvider(MemoryProvider):
         self._retain_tags: List[str] = []
         self._tags: list[str] | None = None
         self._observation_scopes: Any = None
+        # Live session mode (see _apply_retain_policy); set here so a disabled provider reads it too.
+        self._sessions_api, self._thoughts = False, False
+        self._session_link: SessionLink | None = None
+        self._session_turn = 0
+        self._turn_started = False
+        self._sent_calls: set[str] = set()  # tool calls this turn already sent live
         self._retain_source = _DEFAULT_RETAIN_SOURCE
         self._retain_strategy = _DEFAULT_RETAIN_STRATEGY
         self._retain_user_prefix, self._retain_assistant_prefix = "User", "Assistant"
@@ -820,6 +1057,11 @@ class HindsightMemoryProvider(MemoryProvider):
         # already reported (turn path). Lets the indicator tell the truth instead of "saving…" (#6819).
         self._retains_dropped = 0
         self._retains_dropped_shown = 0
+        # Retains given up on for now but kept on disk for the next session (#7467), same scheme.
+        self._retains_parked = 0
+        self._retains_parked_shown = 0
+        self._route_misses = 0  # 404s in a row on retain (#7468)
+        self._endpoint_checked_at: float | None = None  # monotonic time of the last endpoint check
         # Set once the primary bank rejects append because it keeps no document text (#5599).
         self._append_unsupported = False
         self._apply_retain_policy({})
@@ -1086,6 +1328,16 @@ class HindsightMemoryProvider(MemoryProvider):
                 "default": False,
             },
             {
+                "key": "sessions_api",
+                "description": "Send the conversation through Hindsight's sessions API: Hindsight saves the turns itself, batched, instead of one retain per turn (a server without sessions: retained per turn)",
+                "default": True,
+            },
+            {
+                "key": "thoughts",
+                "description": "With sessions_api on: the session also checks each turn against memory and sends thoughts when the agent goes against what it records (one model call per check)",
+                "default": False,
+            },
+            {
                 "key": "recall_indicator",
                 "description": "Show a '💭 Hindsight — recalled N memories' status line when auto-recall injects memory (turn off for customer-facing agents)",
                 "default": True,
@@ -1299,17 +1551,20 @@ class HindsightMemoryProvider(MemoryProvider):
                 )
             return self._client
 
-    def _run_sync(self, coro):
-        """Schedule *coro* on the shared loop using the configured timeout."""
-        return _run_sync(coro, timeout=self._timeout)
+    def _run_sync(self, coro, timeout: float | None = None):
+        """Schedule *coro* on the shared loop using *timeout*, else the configured timeout."""
+        return _run_sync(coro, timeout=timeout or self._timeout)
 
-    def _run_hindsight_operation(self, operation, *, repeatable: bool = True):
+    def _tool_timeout(self) -> float:
+        return min(float(self._timeout or _DEFAULT_TIMEOUT), _TOOL_TIMEOUT)
+
+    def _run_hindsight_operation(self, operation, *, repeatable: bool = True, timeout: float | None = None):
         """Run an async client operation, recreating the client and retrying once when its
         connection went stale: for local_embedded, a daemon that is no longer there; in any mode,
         a pooled connection the server already closed (#5734). The server may have read a request
         it dropped mid-way, so that retry is only for a *repeatable* operation."""
         try:
-            return self._run_sync(operation(self._get_client()))
+            return self._run_sync(operation(self._get_client()), timeout)
         except Exception as exc:
             text = f"{type(exc).__name__}: {exc}".lower()
             stale_daemon = self._mode == "local_embedded" and any(m in text for m in _RETRIABLE_CONNECTION_MARKERS)
@@ -1323,7 +1578,7 @@ class HindsightMemoryProvider(MemoryProvider):
                 with contextlib.suppress(Exception):
                     self._run_sync(stale.aclose())
             client = self._get_client()
-            return self._run_sync(operation(client))
+            return self._run_sync(operation(client), timeout)
 
     # -- retain writer thread + server-side visibility -------------------------
 
@@ -1373,38 +1628,194 @@ class HindsightMemoryProvider(MemoryProvider):
         turn buffer moved on (#5218), and a down server costs one timeout per turn rather
         than one per queued retain. Resending is safe for async retains: each carries its
         own operation_id, which the server answers as a replay rather than new work. A sync
-        retain whose reply was lost may be stored twice; that beats losing it."""
+        retain whose reply was lost may be stored twice; that beats losing it.
+
+        A failure holds back only the retains for the same first bank, so an extra bank that is
+        down never stalls the primary (#7038). A retain given up on is kept on disk for the next
+        session (#7467), unless the server refused the retain itself (a 400/422, say)."""
         self._settle_retain_ops()
         with self._retain_backlog_lock:
             self._retain_backlog.extend(_QueuedRetain(retain) for retain in retains)
-            if (excess := len(self._retain_backlog) - _RETAIN_BACKLOG_LIMIT) > 0:
-                logger.warning("Hindsight retain backlog full; dropping the %d oldest unsent retain(s)", excess)
-                del self._retain_backlog[:excess]
-                self._retains_dropped += excess
+            overflow = self._take_backlog_overflow()
+        if overflow:
+            self._park_retains(overflow, "the retain backlog is full")
+        held: set[str] = set()  # banks that failed in this pass
         while True:
             with self._retain_backlog_lock:
                 # Once shutdown() took the backlog to disk, the next session sends it instead.
-                if not self._retain_backlog or self._unsent_spooled.is_set():
+                if self._unsent_spooled.is_set():
                     return
-                entry = self._retain_backlog[0]
+                entry = next(
+                    (
+                        e
+                        for e in self._retain_backlog
+                        if e.retain.bank_ids[0] not in held
+                        and self._extra_bank_available("retain", e.retain.bank_ids[0])
+                    ),
+                    None,
+                )
+            if entry is None:
+                return
             try:
                 self._send_retain(entry.retain)
             except Exception as exc:
                 entry.failures += 1
-                if not (_retain_error_is_permanent(exc) or entry.failures >= _RETAIN_MAX_ATTEMPTS):
+                keep = not _retain_error_is_permanent(exc) and entry.failures < _RETAIN_MAX_ATTEMPTS
+                if _retain_error_is_permanent(exc):
                     logger.warning(
-                        "Hindsight retain failed (attempt %d), will resend it with the next retain: %s",
+                        "Hindsight refused a retain to %s, dropping it: %s", self._endpoint(), exc, exc_info=True
+                    )
+                    self._retains_dropped += 1
+                elif not keep:
+                    self._park_retains([entry.retain], f"it failed {entry.failures} times ({exc})")
+                else:
+                    logger.warning(
+                        "Hindsight retain to %s failed (attempt %d), will resend it with the next retain: %s",
+                        self._endpoint(),
                         entry.failures,
                         exc,
                     )
-                    return
-                logger.warning(
-                    "Hindsight retain failed after %d attempt(s), dropping it: %s", entry.failures, exc, exc_info=True
-                )
-                self._retains_dropped += 1
+                    held.add(entry.retain.bank_ids[0])
+                if not _retain_error_is_permanent(exc) and (extra_bank := self._extra_bank_of(entry.retain)):
+                    self._log_bank_failure("retain", extra_bank, exc)  # cooldown, as for a fan-out write
+                # Last: it may switch the endpoint, and the lines above name the one that failed. A save
+                # the server refused is dropped, so it is not one the streak's ERROR says is kept.
+                # An extra bank's resend stays out of the streak, so a flapping mirror never resets or
+                # inflates the count the primary's ERROR is based on.
+                if not _retain_error_is_permanent(exc) and not entry.retain.extra_bank:
+                    self._note_retain_failure(exc)
+                if keep:
+                    continue
+            else:
+                if extra_bank := self._extra_bank_of(entry.retain):
+                    self._mark_bank_ok("retain", extra_bank)
+                else:  # a mirror answering says nothing about the primary's streak
+                    self._note_retain_success()
             with self._retain_backlog_lock:
-                if self._retain_backlog and self._retain_backlog[0] is entry:
-                    self._retain_backlog.pop(0)
+                self._retain_backlog = [e for e in self._retain_backlog if e is not entry]
+
+    def _extra_bank_of(self, retain: _PendingRetain) -> str:
+        """The extra bank a re-queued single-bank entry is for (#7038), else ''. Its writes go
+        through the same cooldown bookkeeping as the fan-out write that missed it."""
+        return retain.bank_ids[0] if retain.extra_bank else ""
+
+    def _take_backlog_overflow(self) -> list[_PendingRetain]:
+        """Remove and return the oldest backlog entries past the limit (caller holds the lock). From
+        _send_retain this can take the entry being sent; if that send then succeeds, the next
+        session sends it again: a replay for an async retain, accepted over more bookkeeping."""
+        excess = len(self._retain_backlog) - _RETAIN_BACKLOG_LIMIT
+        if excess <= 0:
+            return []
+        taken, self._retain_backlog = self._retain_backlog[:excess], self._retain_backlog[excess:]
+        return [entry.retain for entry in taken]
+
+    def _park_retains(self, retains: list[_PendingRetain], why: str) -> None:
+        """Keep retains the writer gives up on on disk for the next session (#7467): an endpoint
+        or key that is wrong for hours otherwise loses every save made meanwhile."""
+        if path := self._write_spool_file(retains, []):
+            logger.warning(
+                "Hindsight could not save %d retain(s) to %s because %s; kept them in %s for the next session",
+                len(retains),
+                self._endpoint(),
+                why,
+                path,
+            )
+            self._retains_parked += len(retains)
+        else:
+            self._retains_dropped += len(retains)
+
+    def _endpoint(self) -> str:
+        """The URL calls go to: the embedded daemon's resolved port, else the configured api_url."""
+        url = self._embedded_url if self._mode == "local_embedded" else None
+        return str(url) if url else (self._api_url or "")
+
+    def _note_retain_failure(self, exc: Exception) -> None:
+        """Count failures in a row with the same error, process-wide, and log one ERROR (at most
+        once an hour) when they pile up (#7467). Repeated 404s also recheck the endpoint (#7468)."""
+        status = getattr(exc, "status", None)
+        signature = f"{type(exc).__name__} {status or ''} {self._endpoint()}"
+        now = time.monotonic()
+        with _retain_failure_lock:
+            streak = _retain_failure_streak
+            streak.count = streak.count + 1 if streak.signature == signature else 1
+            streak.signature = signature
+            escalate = streak.count >= _RETAIN_ESCALATE_AFTER and (
+                streak.logged_at is None or now - streak.logged_at >= _RETAIN_ESCALATE_EVERY_S
+            )
+            if escalate:
+                streak.logged_at = now
+            count = streak.count
+        if escalate:
+            logger.error(
+                "Hindsight memory saves are failing: %d in a row to %s with %s: %s. They are kept and sent "
+                "again once the server or the config is fixed.",
+                count,
+                self._endpoint(),
+                type(exc).__name__,
+                _api_error_detail(exc),
+            )
+        self._route_misses = self._route_misses + 1 if status == 404 else 0
+        checked_at = self._endpoint_checked_at
+        if self._route_misses >= _ENDPOINT_RECHECK_AFTER and (
+            checked_at is None or time.monotonic() - checked_at >= _ENDPOINT_RECHECK_EVERY_S
+        ):
+            self._route_misses = 0
+            self._endpoint_checked_at = time.monotonic()
+            self._recheck_endpoint()
+
+    def _note_retain_success(self) -> None:
+        self._route_misses = 0
+        with _retain_failure_lock:
+            streak = _retain_failure_streak
+            if streak.count >= _RETAIN_ESCALATE_AFTER:
+                logger.info("Hindsight memory saves to %s are working again", self._endpoint())
+            streak.signature, streak.count, streak.logged_at = None, 0, None
+
+    def _recheck_endpoint(self) -> None:
+        """Every save got a 404: ask the endpoint whether it is a Hindsight API at all (#7468). A
+        server that answers /health but is something else (#7466) kept a running process failing
+        until restart, even after the config was fixed. If it is not one, drop the cached client so
+        the endpoint is resolved again: the profile env's port for local_embedded, else the
+        config's api_url. Retains kept on disk meanwhile are sent once it changed."""
+        old = self._endpoint()
+        # A blocking probe (up to 5s) on the writer thread, so saves queued behind it wait: accepted,
+        # as for the append probe, because it runs at most once a minute and only after 404s in a row.
+        try:
+            if _fetch_hindsight_api_version(old, self._api_key):
+                return  # a real Hindsight API: these 404s mean something else
+        except _VersionProbeUnreachable:
+            return  # down, not wrong: the connection retry handles that
+        with self._client_lock:
+            stale, self._client, self._embedded_url = self._client, None, None
+        if stale is not None:
+            with contextlib.suppress(Exception):
+                self._run_sync(stale.aclose())
+        # Key and URL are swapped without a lock: a recall on another thread may pair them wrong for
+        # one call, or hold the old client as it closes, and fail once. Accepted: this runs only
+        # after the endpoint was found wrong, where every call was failing anyway.
+        if self._mode != "local_embedded":
+            cfg = resolve_chat_config(_load_config(), ChatScope(self._platform, self._chat_id, self._thread_id)).values
+            self._api_key = _cloud_api_key(cfg)
+            self._api_url = _configured_api_url(cfg, self._mode)
+        try:
+            self._get_client()  # local_embedded: resolves the daemon's URL again
+        except Exception as exc:
+            logger.warning("Hindsight could not reconnect after the endpoint check: %s", exc)
+        new = self._endpoint()
+        if new == old:
+            # A WARNING: this repeats every few failed saves until the config is fixed, and the
+            # failure streak already logs its hourly ERROR.
+            logger.warning(
+                "Hindsight at %s is not a Hindsight API (no version, every save gets 404); the config still "
+                "points there. Saves are kept until it is fixed.",
+                old,
+            )
+            return
+        # The one loud line for the switch, either way it goes: a fixed config or a newly broken one.
+        logger.error("Hindsight at %s is not a Hindsight API (every save got 404); now using %s", old, new)
+        # Runs on the writer thread and queues onto the queue it drains: fine because _retain_queue
+        # is unbounded, so the put never blocks. A maxsize there would deadlock this.
+        self._resend_unsent_retains()
 
     def _atexit_shutdown(self) -> None:
         try:
@@ -1580,13 +1991,26 @@ class HindsightMemoryProvider(MemoryProvider):
         minted at initialize / switch time) and don't pass ``update_mode`` at all — that's the only way the
         resume-overwrite fix (#6654) keeps working on legacy servers.
         """
-        url = self._embedded_url if self._mode == "local_embedded" else None
-        probe_url = str(url) if url else (self._api_url or "")
         if self._append_unsupported:
             return fallback_document_id, None
-        if self._session_id and _check_api_supports_update_mode_append(probe_url, self._api_key):
-            return self._session_id, "append"
+        stable_id = self._kanban_document_id() or self._session_id
+        if stable_id and _check_api_supports_update_mode_append(self._endpoint(), self._api_key):
+            return stable_id, "append"
         return fallback_document_id, None
+
+    def _kanban_task(self) -> str:
+        """The Kanban task this worker runs (Hermes sets it only in the env), else ''."""
+        return os.environ.get("HERMES_KANBAN_TASK", "").strip() if self._agent_context == "kanban" else ""
+
+    def _kanban_document_id(self) -> str:
+        """One document per Kanban task and worker profile, appended to by every run on that task.
+        Each run is a new Hermes session, so a session document re-extracted the task card, which
+        every run repeats, as new content each round (#7211). Per profile, so a worker's and a
+        reviewer's runs never append to the same document."""
+        task = self._kanban_task()
+        if not task:
+            return ""
+        return f"kanban-{task}-{self._agent_identity}" if self._agent_identity else f"kanban-{task}"
 
     # -- lifecycle ---------------------------------------------------------------
 
@@ -1627,15 +2051,18 @@ class HindsightMemoryProvider(MemoryProvider):
         if self._mode == "local_embedded":
             # Must precede the daemon_embed_manager import, which reads it at import time.
             _export_port_health_grace_timeout(cfg)
-            status = _check_local_runtime()
-            if not status.available:
-                logger.warning(
-                    "Hindsight local mode disabled because its runtime could not be imported: %s.%s",
-                    status.reason,
-                    _local_runtime_hint(status.reason),
-                )
-                self._mode = "disabled"
-                return
+        # is_available() only finds these modules (#7353); they load here, on the thread that
+        # initializes, before the writer and prefetch threads exist. Left to those threads, two of
+        # them importing the client for the first time at once deadlock on its module locks.
+        status = _import_local_runtime(_LOCAL_RUNTIME_MODULES if self._mode == "local_embedded" else _CLIENT_MODULES)
+        if not status.available:
+            logger.warning(
+                "Hindsight disabled because its runtime could not be imported: %s.%s",
+                status.reason,
+                _local_runtime_hint(status.reason),
+            )
+            self._mode = "disabled"
+            return
         self._apply_connection_settings(cfg)
         self._apply_retain_settings(cfg)
         self._apply_recall_settings(cfg)
@@ -1653,7 +2080,8 @@ class HindsightMemoryProvider(MemoryProvider):
             self._mode,
             self._api_url,
             self._bank_id,
-            self._bank_source,
+            # Name the fallback: a bank picked from a folder Hermes did not pass is one grep away.
+            f"{self._bank_source}, folder from session cwd" if self._cwd_from_session else self._bank_source,
             self._budget,
             self._memory_mode,
             self._prefetch_method,
@@ -1717,24 +2145,29 @@ class HindsightMemoryProvider(MemoryProvider):
                 ordered.append(bank)
         return ordered
 
-    def _write_to_banks(self, bank_ids: list[str], write: Callable[[str], Any]) -> None:
+    def _write_to_banks(self, bank_ids: list[str], write: Callable[[str], Any]) -> list[str]:
         """Write to the primary bank, then to each extra bank with failures isolated.
 
         A failing primary raises straight away, before any extra bank is touched, so a
         failed retain is reported exactly as on the single-bank path and a retry cannot
         duplicate the item in the extra banks. A failing extra bank is logged and skipped,
-        then left out for the cooldown; it misses the writes made during that time.
+        then left out for the cooldown. Returns the extra banks that missed this write, which
+        the retain writer keeps for a resend (#7038).
         """
         write(bank_ids[0])
+        missed: list[str] = []
         for bank_id in bank_ids[1:]:
             if not self._extra_bank_available("retain", bank_id):
+                missed.append(bank_id)
                 continue
             try:
                 write(bank_id)
             except Exception as exc:
                 self._log_bank_failure("retain", bank_id, exc)
+                missed.append(bank_id)
             else:
                 self._mark_bank_ok("retain", bank_id)
+        return missed
 
     def _extra_bank_available(self, operation: str, bank_id: str) -> bool:
         """False while an extra bank is cooling down after a failed *operation* on it."""
@@ -1802,8 +2235,7 @@ class HindsightMemoryProvider(MemoryProvider):
     def _apply_connection_settings(self, cfg: dict) -> None:
         """Endpoint, bank and mode selectors from *cfg* (env fallbacks where documented)."""
         self._api_key = _cloud_api_key(cfg)
-        default_url = _DEFAULT_LOCAL_URL if self._mode in {"local_embedded", "local_external"} else _DEFAULT_API_URL
-        self._api_url = cfg.get("api_url") or get_secret("HINDSIGHT_API_URL", "") or default_url
+        self._api_url = _configured_api_url(cfg, self._mode)
 
         banks = cfg_get(cfg, "banks", "hermes", default={})
         self._bank_id_template = cfg.get("bank_id_template", "") or ""
@@ -1826,6 +2258,10 @@ class HindsightMemoryProvider(MemoryProvider):
             "project" in _template_fields(tag) for value in tag_settings for tag in _normalize_string_list(value)
         )
         root, cwd_bank, self._project = None, None, ""
+        self._cwd_from_session = False
+        if not self._cwd and (trusted_dirs or uses_project):
+            self._cwd = _hermes_session_cwd(self._session_id)
+            self._cwd_from_session = bool(self._cwd)
         if self._cwd and (trusted_dirs or uses_project):
             try:
                 root = _repository_root(self._cwd)
@@ -1923,6 +2359,14 @@ class HindsightMemoryProvider(MemoryProvider):
         # for the queue to drain AND the server-side op(s) to complete.
         self._prefetch_waits_for_retain = cfg.get("prefetch_waits_for_retain", True)
         self._prefetch_retain_drain_timeout = _parse_float_setting(cfg.get("prefetch_retain_drain_timeout"), 10.0)
+        # Sessions API: the conversation streams into a Hindsight session, which saves the turns several
+        # at a time instead of one retain per turn: ~80% fewer extraction + consolidation tokens on a
+        # 20-turn chat at a 6 s pace, measured 2026-12-17. On by default; a server that answers 404
+        # (sessions off, or too old) makes the link unsupported and every turn is retained per turn.
+        self._sessions_api = bool(cfg.get("sessions_api", True))
+        # The session's checks and thoughts: off, the session only saves the turns, and the prompt and
+        # tool calls are no longer sent mid-turn (only a check reads them before the turn ends).
+        self._thoughts = bool(cfg.get("thoughts", False))
 
     def _apply_recall_settings(self, cfg: dict) -> None:
         """Recall knobs are pure config too (``{}`` yields the defaults)."""
@@ -2114,7 +2558,7 @@ class HindsightMemoryProvider(MemoryProvider):
             logger.debug("Prefetch: skipped (%s)", why)
         return why is not None
 
-    def _recall(self, query: str) -> list:
+    def _recall(self, query: str, timeout: float | None = None) -> list:
         """Semantic recall across the write set (primary bank first, then
         mirrors/additional banks), then any recall-only banks. A result whose text an
         earlier bank already returned is dropped.
@@ -2122,9 +2566,12 @@ class HindsightMemoryProvider(MemoryProvider):
         All banks are queried concurrently, each with the configured budget and
         ``recall_max_tokens`` (an even share of it when ``recall_max_tokens_mode``
         is ``split``). A primary-bank failure raises, exactly as the single-bank
-        recall does; a failing extra bank is skipped with a warning.
-        Single-bank configs query exactly ``_bank_id``.
+        recall does; a failing extra bank is skipped with a warning and cooled down, unless
+        only its connection dropped.
+        Single-bank configs query exactly ``_bank_id``. *timeout* caps the whole call
+        (default: the configured ``timeout``).
         """
+        timeout = timeout or float(self._timeout or _DEFAULT_TIMEOUT)
         bank_ids = [
             bank_id
             for i, bank_id in enumerate(self._build_recall_bank_ids())
@@ -2152,7 +2599,7 @@ class HindsightMemoryProvider(MemoryProvider):
             kwargs["min_scores"] = self._recall_min_scores
 
         async def _recall_all(client):
-            extra_timeout = float(self._timeout or _DEFAULT_TIMEOUT) * _EXTRA_BANK_TIMEOUT_SHARE
+            extra_timeout = timeout * _EXTRA_BANK_TIMEOUT_SHARE
             primary = asyncio.ensure_future(client.arecall(bank_id=bank_ids[0], **kwargs))
             extras = [
                 asyncio.ensure_future(asyncio.wait_for(client.arecall(bank_id=bank_id, **kwargs), extra_timeout))
@@ -2171,11 +2618,15 @@ class HindsightMemoryProvider(MemoryProvider):
             return [first, *await asyncio.gather(*extras, return_exceptions=True)]
 
         results, seen = [], set()
-        for bank_id, resp in zip(bank_ids, self._run_hindsight_operation(_recall_all)):
+        for bank_id, resp in zip(bank_ids, self._run_hindsight_operation(_recall_all, timeout=timeout)):
             is_extra = bank_id != bank_ids[0]
             if isinstance(resp, BaseException):
                 # A bank nothing was retained to answers 404: it has nothing to find, it is not down.
-                if not _bank_not_written_yet(resp):
+                # A dropped pooled connection is the connection, not the bank: every bank sharing
+                # it fails at once, and cooling each down for 300s took recall offline (#6928).
+                if _STALE_KEEPALIVE_MARKER in str(resp).lower():
+                    logger.info("Hindsight recall: bank %s skipped this turn: %r", bank_id, resp)
+                elif not _bank_not_written_yet(resp):
                     self._log_bank_failure("recall", bank_id, resp)
                 elif is_extra:
                     self._mark_bank_ok("recall", bank_id)
@@ -2184,7 +2635,7 @@ class HindsightMemoryProvider(MemoryProvider):
                 self._mark_bank_ok("recall", bank_id)
             bank_results = resp.results or []
             if self._recall_min_scores:
-                bank_results = [r for r in bank_results if _clears_min_scores(r, self._recall_min_scores)]
+                bank_results = _filter_by_min_scores(bank_results, self._recall_min_scores)
             # Drop only what an earlier bank already returned; one bank's own answer passes
             # through untouched, so a single-bank recall is exactly the server's response.
             kept = [r for r in bank_results if getattr(r, "text", None) not in seen]
@@ -2253,11 +2704,13 @@ class HindsightMemoryProvider(MemoryProvider):
         self._prefetch_thread.join(timeout=timeout)
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
+        thoughts = self._session_thoughts()
         # Opt-in: recall synchronously against the *current* message so the
         # injected memories match this turn's query, not the previous turn's.
         # See NousResearch/hermes-agent#5820.
         if self._recall_sync:
-            return self._finish_prefetch(*(("", 0) if self._recall_disabled() else self._do_recall(query)))
+            block = self._finish_prefetch(*(("", 0) if self._recall_disabled() else self._do_recall(query)))
+            return "\n\n".join(b for b in (thoughts, block) if b)
         # The first turn of a session has no previous turn to have warmed a result, so it would
         # inject nothing — and a new device's first question ("my doctor wants me on amoxicillin")
         # is where a forgotten allergy costs most. Start the background recall for this message
@@ -2271,7 +2724,120 @@ class HindsightMemoryProvider(MemoryProvider):
         with self._prefetch_lock:
             result, count = self._prefetch_result, self._prefetch_count
             self._prefetch_result, self._prefetch_count = "", 0
-        return self._finish_prefetch(result, count)
+        return "\n\n".join(b for b in (thoughts, self._finish_prefetch(result, count)) if b)
+
+    # -- live session --------------------------------------------------------------
+
+    def _session(self) -> SessionLink | None:
+        """The live session link, when session mode is on and the server has sessions."""
+        if not self._sessions_api or self._mode == "disabled" or not self._session_id:
+            return None
+        # Nothing to save (auto_retain off) and nothing to check (thoughts off): a session would only
+        # store turns nobody reads.
+        if not self._auto_retain and not self._thoughts:
+            return None
+        if self._session_link is None:
+            options = SessionOptions(
+                document_id=self._document_id,
+                thoughts=self._thoughts,
+                document=self._auto_retain,
+                metadata={"harness": "hermes", "session_id": self._session_id},
+                context=self._retain_context,
+                strategy=self._retain_strategy or None,
+                tags=self._tags or None,
+                observation_scopes=self._observation_scopes or None,
+            )
+            self._session_link = SessionLink(
+                api_url=self._api_url,
+                api_key=self._api_key or "",
+                bank_id=self._bank_id,
+                session_id=self._session_id,
+                options=options,
+                timeout=float(self._timeout),
+            )
+        return self._session_link if self._session_link.supported else None
+
+    def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
+        """The prompt goes into the session as soon as the turn starts, so the live session's heads-up check
+        runs while the agent reads it; a thought it writes reaches the agent on a later tool result or turn."""
+        link = self._session() if self._thoughts else None
+        if link is None or not message:
+            return
+        self._session_turn += 1
+        self._turn_started = True
+        # Cleaned like the turn's end sends it: the server keeps the first copy of an id.
+        prompt = _clean_messages([{"id": f"t{self._session_turn}:0", "role": "user", "content": message}])
+        try:
+            link.append(_stamped(prompt))
+        except Exception as exc:
+            logger.warning("Hindsight session: prompt not sent: %s", exc)
+
+    def _session_thoughts(self) -> str:
+        link = self._session() if self._thoughts else None
+        if link is None:
+            return ""
+        try:
+            thoughts = link.take_thoughts()
+        except Exception as exc:
+            logger.warning("Hindsight session: thoughts not fetched: %s", exc)
+            return ""
+        return thoughts_block(thoughts) if thoughts else ""
+
+    def _sync_session_turn(self, transcript: list[dict[str, Any]], bot_label: str | None) -> bool:
+        """Send the finished turn into the session; False when there is no session to send it to."""
+        link = self._session()
+        if link is None:
+            return False
+        if not self._turn_started:  # an older Hermes, without on_turn_start
+            self._session_turn += 1
+        self._turn_started = False
+        # Ids first, then the shared cleanup (as the per-turn retain does): a dropped row must not
+        # shift the ids of the rows after it.
+        turn = _clean_turn(turn_messages(transcript, self._session_turn, self._sent_calls), bot_label)
+        self._sent_calls = set()
+        if turn.skipped:
+            logger.debug("sync_turn: nothing of the turn sent to the session (%s)", turn.skipped)
+        # A skipped turn still ends: the session closes it with nothing more saved.
+        batch = [] if turn.skipped else _stamped(turn.messages)
+        try:
+            try:
+                link.append(batch, turn_end=True)
+            except Exception:
+                link.append(batch, turn_end=True)  # once more: the messages carry ids, a resend is safe
+        except Exception as exc:
+            if _session_never_stored(exc):
+                # Refused or unreachable: the turn is retained the old way instead of being lost.
+                logger.warning("Hindsight session: turn not sent, retaining it per turn: %s", exc)
+                return False
+            # A timeout may have landed: retaining it per turn too would store the turn twice.
+            logger.warning("Hindsight session: turn may not have been sent: %s", exc)
+        # A server without sessions said so on this append: the turn is retained the old way.
+        return link.supported
+
+    def on_tool_result(
+        self, tool_name: str = "", args: Any = None, result: Any = None, tool_call_id: str = "", **_: Any
+    ) -> str | None:
+        """Hermes' ``transform_tool_result`` hook: the call goes into the session as soon as the tool
+        returns, so the live session checks it mid-turn, and any thought already back rides on this result. Never
+        waits for a check: a thought that is not back yet reaches the agent on a later tool result."""
+        link = self._session() if self._thoughts and self._turn_started else None
+        if link is None or not tool_call_id:
+            return None
+        try:
+            # Short: Hermes waits on this hook before the agent sees the result. A call not sent now
+            # still reaches the session with the turn's end.
+            link.append(
+                _stamped(
+                    _clean_messages(tool_call_messages(self._session_turn, tool_call_id, tool_name, args, result))
+                ),
+                timeout=_TOOL_RESULT_SEND_TIMEOUT_S,
+            )
+            self._sent_calls.add(tool_call_id)
+            thoughts = link.pop_thoughts()
+        except Exception as exc:
+            logger.warning("Hindsight session: tool call not sent: %s", exc)
+            return None
+        return f"{result}\n\n{thoughts_block(thoughts)}" if thoughts else None
 
     def recall_status(self) -> Optional[RecallStatus]:
         """Count injected by the last prefetch; None if nothing injected or ``recall_indicator=false``."""
@@ -2308,25 +2874,31 @@ class HindsightMemoryProvider(MemoryProvider):
 
     # -- retain ------------------------------------------------------------------
 
-    def _build_turn_messages(
-        self,
-        user_content: str,
-        assistant_content: str,
-        bot_label: str | None = None,
-        tool_calls: List[str] | None = None,
-    ) -> List[Dict[str, str]]:
-        """*bot_label* names the agent that wrote the user side (None: a human did). It becomes
-        that message's role and label, so extraction doesn't read a bot's words as the User's
-        (#5374). The server reads role as plain text, so any name is accepted. *tool_calls*
-        (see ``_tool_call_lines``) go between the two as one ``tool`` message (#6818)."""
+    def _build_turn_messages(self, turn: List[Dict[str, Any]], bot_label: str | None = None) -> List[Dict[str, str]]:
+        """The per-turn retain's messages from *turn*, the rows ``_clean_turn`` left (the live session
+        sends the same rows). *bot_label* names the agent that wrote the user side (None: a human did):
+        it becomes that message's role and label, so extraction doesn't read a bot's words as the
+        User's (#5374); the server reads role as plain text, so any name is accepted. The turn's
+        tool calls (see ``_tool_call_lines``) go between the two as one ``tool`` message (#6818)."""
         now = _event_timestamp()  # one turn -> every message shares the event timestamp
-        user_role, user_label = ("user", self._retain_user_prefix) if bot_label is None else (bot_label, bot_label)
-        messages = [{"role": user_role, "content": f"{user_label}: {user_content}", "timestamp": now}]
-        if tool_calls:
+        messages: List[Dict[str, str]] = []
+        for row in turn:
+            text = _content_text(row.get("content")).strip()
+            if row.get("role") != "user" or not text:
+                continue
+            if bot_label is None:
+                messages.append({"role": "user", "content": f"{self._retain_user_prefix}: {text}", "timestamp": now})
+            else:  # _clean_messages already put the name on a text row; a multimodal one gets it here
+                labelled = text if isinstance(row.get("content"), str) else f"{bot_label}: {text}"
+                messages.append({"role": bot_label, "content": labelled, "timestamp": now})
+        if tool_calls := _tool_call_lines(turn):
             messages.append({"role": "tool", "content": "\n".join(tool_calls), "timestamp": now})
-        messages.append(
-            {"role": "assistant", "content": f"{self._retain_assistant_prefix}: {assistant_content}", "timestamp": now}
+        said = "\n\n".join(
+            text
+            for row in turn
+            if row.get("role") == "assistant" and (text := _content_text(row.get("content")).strip())
         )
+        messages.append({"role": "assistant", "content": f"{self._retain_assistant_prefix}: {said}", "timestamp": now})
         return messages
 
     def _build_metadata(self, *, message_count: int, turn_index: int) -> Dict[str, str]:
@@ -2411,6 +2983,10 @@ class HindsightMemoryProvider(MemoryProvider):
         # would flip the document's tag set and re-consolidate it from scratch.
         parent = self._parent_session_id if self._parent_session_id != self._session_id else ""
         lineage = (("session", self._session_id), ("parent", parent))
+        if document_id == self._kanban_document_id():
+            # Every run on the task appends here under a new session: a per-session tag would
+            # change the document's tags each run and re-consolidate all of it. The task's is stable.
+            lineage = (("kanban", self._kanban_task()),)
         bank_ids = list(self._write_bank_ids)
         return _PendingRetain(
             item=self._build_retain_kwargs(
@@ -2477,7 +3053,20 @@ class HindsightMemoryProvider(MemoryProvider):
             if retain.retain_async:
                 self._track_retain_ops(resp, bank_id, wait=retain.track_ops and self._prefetch_waits_for_retain)
 
-        self._write_to_banks(retain.bank_ids, _write)
+        if missed := self._write_to_banks(retain.bank_ids, _write):
+            # Each missed extra bank gets its own entry, sent once that bank answers again. Same
+            # operation_id, so a write the bank did get before failing is a replay (#7038). In that
+            # entry the extra bank is bank_ids[0], so a failure raises like a primary's and counts
+            # toward the entry's attempts; _run_retains' held set and cooldown check keep it from
+            # stalling other banks' entries.
+            with self._retain_backlog_lock:
+                self._retain_backlog.extend(
+                    _QueuedRetain(retain.model_copy(update={"bank_ids": [bank_id], "extra_bank": True}))
+                    for bank_id in missed
+                )
+                overflow = self._take_backlog_overflow()
+            if overflow:
+                self._park_retains(overflow, "the retain backlog is full")
         logger.debug("Hindsight %s succeeded", retain.label)
 
     def sync_turn(
@@ -2492,29 +3081,35 @@ class HindsightMemoryProvider(MemoryProvider):
         """Enqueue a retain for the current turn (non-blocking; writer thread). Dropped
         once shutdown() fired so post-exit retains never reach aiohttp during teardown.
         *turn_author* (``{"id", "name", "is_bot"}``) is who wrote the user side; *messages* is
-        Hermes' transcript so far, read only for this turn's tool calls. Hermes sends each only
-        to a signature that names it."""
+        Hermes' transcript so far, of which this turn (from its user message on) is saved. Hermes
+        sends each only to a signature that names it. Both paths save the turn as ``_clean_turn``
+        leaves it: what Hermes injected (recalled memory, attachment bodies, its own notices) is not
+        the conversation, and a turn that was nothing else is not saved. In session mode the turn
+        goes to the live session instead, which saves it (or not, with auto_retain off: the session
+        then only checks)."""
+        if session_id:
+            self._session_id = str(session_id).strip()
+        # An older Hermes sends no transcript: the two strings are the turn.
+        transcript = messages or [
+            {"role": "user", "content": user_content or ""},
+            {"role": "assistant", "content": assistant_content or ""},
+        ]
+        bot_label = _bot_label(turn_author)
+        if not self._shutting_down.is_set() and self._sync_session_turn(transcript, bot_label):
+            return
+        turn = _clean_turn(turn_messages(transcript, 0), bot_label)
         why = (
             "auto_retain disabled"
             if not self._auto_retain
             else "shutting down"
             if self._shutting_down.is_set()
-            else None
+            else turn.skipped
         )
         if why:
             logger.debug("sync_turn: skipped (%s)", why)
             return
-        if session_id:
-            self._session_id = str(session_id).strip()
 
-        self._session_turns.append(
-            json.dumps(
-                self._build_turn_messages(
-                    user_content, assistant_content, _bot_label(turn_author), _tool_call_lines(messages)
-                ),
-                ensure_ascii=False,
-            )
-        )
+        self._session_turns.append(json.dumps(self._build_turn_messages(turn.messages, bot_label), ensure_ascii=False))
         self._turn_counter = self._turn_index = self._turn_counter + 1
         if remainder := self._turn_counter % self._retain_every_n_turns:
             logger.debug(
@@ -2600,6 +3195,9 @@ class HindsightMemoryProvider(MemoryProvider):
         if (dropped := self._retains_dropped - self._retains_dropped_shown) > 0:
             self._retains_dropped_shown += dropped
             return f"{dropped} earlier save(s) to memory failed and were dropped (see the Hermes log)"
+        if (parked := self._retains_parked - self._retains_parked_shown) > 0:
+            self._retains_parked_shown += parked
+            return f"{parked} save(s) to memory keep failing; kept on disk for the next session (see the Hermes log)"
         with self._retain_backlog_lock:  # the writer pops from it
             waiting = sum(1 for entry in self._retain_backlog if entry.failures)
         if waiting:
@@ -2661,7 +3259,7 @@ class HindsightMemoryProvider(MemoryProvider):
     def _tool_recall(self, args: dict) -> str:
         query = args["query"]
         logger.debug("Tool hindsight_recall: bank=%s, query_len=%d, budget=%s", self._bank_id, len(query), self._budget)
-        results = self._recall(query)
+        results = self._recall(query, timeout=self._tool_timeout())
         logger.debug("Tool hindsight_recall: %d results", len(results))
         tz = _hermes_now().tzinfo
         return (
@@ -2686,7 +3284,8 @@ class HindsightMemoryProvider(MemoryProvider):
         resp = self._run_hindsight_operation(
             lambda c: _pages_method(c, "asearch_pages", "asearch_knowledge_base")(
                 bank_id=self._bank_id, q=args["query"], limit=limit
-            )
+            ),
+            timeout=self._tool_timeout(),
         )
         lines = []
         for hit in resp.results or []:
@@ -2701,16 +3300,22 @@ class HindsightMemoryProvider(MemoryProvider):
         page = self._run_hindsight_operation(
             lambda c: _pages_method(c, "aget_page", "aget_knowledge_page")(
                 bank_id=self._bank_id, page_id=args["page_id"]
-            )
+            ),
+            timeout=self._tool_timeout(),
         )
         # The body opens with its own title, so it goes out as-is (a "# name" line doubled it).
         return (page.body or "").strip() or f"Page {page.name} is not built yet."
 
     def _tool_list_pages(self, args: dict) -> str:
-        # The pre-1.2.1 tree method takes no tag filters, so pass the bank only.
-        tree = self._run_hindsight_operation(
-            lambda c: _pages_method(c, "aget_page_tree", "aget_knowledge_base_tree")(bank_id=self._bank_id)
-        )
+        def _tree(client: Any) -> Any:
+            method = _pages_method(client, "aget_page_tree", "aget_knowledge_base_tree")
+            # detail="basic" skips the server's per-page staleness scan the list never shows (#7002);
+            # clients before 1.3.1 take no detail. No tag filters: the pre-1.2.1 method takes none.
+            if "detail" in inspect.signature(method).parameters:
+                return method(bank_id=self._bank_id, detail="basic")
+            return method(bank_id=self._bank_id)
+
+        tree = self._run_hindsight_operation(_tree, timeout=self._tool_timeout())
         lines: list[str] = []
 
         def _walk(nodes: list, depth: int) -> None:
@@ -2736,6 +3341,7 @@ class HindsightMemoryProvider(MemoryProvider):
                 bank_id=self._bank_id, name=name, source_query=args["question"]
             ),
             repeatable=False,  # a retried create would make a second page
+            timeout=self._tool_timeout(),
         )
         return f"Created page {name} ({resp.page_id}). Hindsight builds it in the background and keeps it up to date."
 
@@ -2826,6 +3432,9 @@ class HindsightMemoryProvider(MemoryProvider):
         # The new session reads session_context afresh: the bank may have changed above, and a
         # mental model refreshed since the last session is picked up here, as the docs promise.
         self._session_context_block = None
+        # The new Hermes session is a new Hindsight session; the old one goes idle and saves itself.
+        self._session_link, self._session_turn, self._turn_started = None, 0, False
+        self._sent_calls = set()
         logger.debug(
             "Hindsight on_session_switch: new_session=%s parent=%s reset=%s doc=%s",
             self._session_id,
@@ -2849,7 +3458,7 @@ class HindsightMemoryProvider(MemoryProvider):
             raise RuntimeError("Hindsight cannot write from this run, so it cannot checkpoint")
         # default=str: an odd value in a message (a multimodal part object) must not raise here, or
         # Hermes would refuse every compression of this conversation for a reason no retry can fix.
-        content = json.dumps(messages, ensure_ascii=False, default=str)
+        content = json.dumps(_clean_messages(messages), ensure_ascii=False, default=str)
         # Same messages -> same document: a retried compaction overwrites, it doesn't duplicate.
         document_id = f"{self._session_id}-checkpoint-{uuid.uuid5(uuid.NAMESPACE_OID, content).hex[:16]}"
         item = self._build_retain_kwargs(
@@ -2878,7 +3487,9 @@ class HindsightMemoryProvider(MemoryProvider):
     def _spool_unsent_retains(self) -> None:
         """Write the retains not sent yet (failed, in flight, or still queued) to disk for the
         next session, and say so once (#6915). The one in flight may still land; resending it
-        is a replay for an async retain, and a possible second copy beats a lost turn."""
+        is a replay for an async retain, and a possible second copy beats a lost turn. Async
+        retain operations the server has not settled go along, so the next session still asks
+        the server to retry one that fails after this process is gone (#7038)."""
         with self._retain_backlog_lock:
             self._unsent_spooled.set()
             unsent = [entry.retain for entry in self._retain_backlog]
@@ -2891,23 +3502,63 @@ class HindsightMemoryProvider(MemoryProvider):
             self._retain_queue.task_done()  # taken here instead of by the writer
             if job is not _WRITER_SENTINEL:
                 unsent.append(job)
-        if not unsent:
+        with self._pending_retain_ops_lock:
+            ops = [
+                _UnsettledOp(bank_id=bank_id, operation_id=op_id, retries=retries)
+                for (bank_id, op_id), retries in self._unsettled_retain_ops.items()
+            ]
+            self._unsettled_retain_ops = {}
+        if not unsent and not ops:
             return
-        folder = get_hermes_home().joinpath(*_UNSENT_RETAINS_DIR)
-        try:
-            folder.mkdir(parents=True, exist_ok=True)
-            path = folder / f"{time.time_ns()}-{uuid.uuid4().hex[:8]}.json"
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps([r.model_dump() for r in unsent], ensure_ascii=False), encoding="utf-8")
-            tmp.replace(path)  # a half-written file is never picked up
-        except OSError as exc:
-            logger.warning("Hindsight could not save %d unsent retain(s), they are lost: %s", len(unsent), exc)
+        path = self._write_spool_file(unsent, ops)
+        if path is None or not unsent:
             return
         msg = f"Hindsight: {len(unsent)} memory save(s) not sent yet, will send them next time."
         logger.warning("%s (%s)", msg, path)
         if self._warning_callback is not None:
             with contextlib.suppress(Exception):
                 self._warning_callback(msg)
+
+    def _write_spool_file(self, retains: list[_PendingRetain], ops: list[_UnsettledOp]) -> Path | None:
+        """Write *retains* and unsettled *ops* to one file the next initialize() sends; None when
+        the disk refused it. Owner-only: it holds the user's conversation. Past
+        _UNSENT_RETAINS_FILE_LIMIT files the oldest go, so a long outage stays bounded (#7038)."""
+        folder = get_hermes_home().joinpath(*_UNSENT_RETAINS_DIR)
+        payload = _SpoolFile(retains=retains, unsettled_ops=ops)
+        try:
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                folder.chmod(0o700)  # one an older version made with the umask
+            path = folder / f"{time.time_ns()}-{uuid.uuid4().hex[:8]}.json"
+            tmp = path.with_suffix(".tmp")
+            with open(tmp, "w", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+                f.write(payload.model_dump_json())
+            tmp.replace(path)  # a half-written file is never picked up
+        except OSError as exc:
+            logger.warning("Hindsight could not save %d unsent retain(s), they are lost: %s", len(retains), exc)
+            return None
+        # Names start with the write time, so sorted is oldest first. A claimed file (one a session
+        # could not read, kept for inspection) or a .tmp a crash left behind counts only once it has
+        # sat for an hour: a fresh one is being read or written right now. Renaming sets ctime.
+        now = time.time()
+        try:
+            files = sorted(
+                f
+                for f in folder.iterdir()
+                if f.suffix == ".json"
+                or ((".claimed-" in f.name or f.suffix == ".tmp") and now - f.stat().st_ctime > _CLAIMED_FILE_MAX_AGE_S)
+            )
+            excess = files[:-_UNSENT_RETAINS_FILE_LIMIT]
+            for old in excess:
+                old.unlink(missing_ok=True)
+        except OSError as exc:
+            # Another session claimed or sent a file while we looked: the file above is written,
+            # so skip pruning this time rather than fail the save that got us here.
+            logger.debug("Hindsight skipped pruning unsent retains: %s", exc)
+            return path
+        if excess:
+            logger.warning("Hindsight unsent-retains folder is full; deleted the %d oldest file(s)", len(excess))
+        return path
 
     def _resend_unsent_retains(self) -> None:
         """Queue the retains an earlier session could not send before it exited (#6915). Each
@@ -2920,16 +3571,21 @@ class HindsightMemoryProvider(MemoryProvider):
             except OSError:
                 continue  # another session took it
             try:
-                retains = [
-                    _PendingRetain.model_validate(raw) for raw in json.loads(claimed.read_text(encoding="utf-8"))
-                ]
-            # ValueError covers bad JSON and pydantic's ValidationError; TypeError, JSON that is no list.
-            except (OSError, ValueError, TypeError) as exc:
+                raw = json.loads(claimed.read_text(encoding="utf-8"))
+                spooled = _SpoolFile.model_validate({"retains": raw} if isinstance(raw, list) else raw)
+            # ValueError covers bad JSON and pydantic's ValidationError (any JSON of the wrong shape).
+            except (OSError, ValueError) as exc:
                 # Left in place under its claimed name: never retried, but there to inspect.
                 logger.warning("Hindsight could not read unsent retains in %s, skipping them: %s", claimed, exc)
                 continue
-            logger.info("Hindsight: sending %d memory save(s) left over from an earlier session", len(retains))
-            for retain in retains:
+            if spooled.retains:
+                logger.info(
+                    "Hindsight: sending %d memory save(s) left over from an earlier session", len(spooled.retains)
+                )
+            with self._pending_retain_ops_lock:
+                for op in spooled.unsettled_ops:
+                    self._unsettled_retain_ops.setdefault((op.bank_id, op.operation_id), op.retries)
+            for retain in spooled.retains:
                 self._enqueue_retain(retain)
             claimed.unlink(missing_ok=True)  # queued now; a new shutdown spools them again if needed
 
@@ -2975,4 +3631,8 @@ class HindsightMemoryProvider(MemoryProvider):
 # happens via self._client.aclose() above.
 def register(ctx) -> None:
     """Register Hindsight as a memory provider plugin."""
-    ctx.register_memory_provider(HindsightMemoryProvider())
+    provider = HindsightMemoryProvider()
+    ctx.register_memory_provider(provider)
+    # Thoughts from the live session reach the agent on tool results, mid-turn. Older Hermes: no hooks.
+    if hasattr(ctx, "register_hook"):
+        ctx.register_hook("transform_tool_result", provider.on_tool_result)

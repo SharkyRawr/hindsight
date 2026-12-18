@@ -284,9 +284,15 @@ impl App {
     }
 
     fn load_documents(&mut self, bank_id: &str) -> Result<()> {
-        let response =
-            self.client
-                .list_documents(bank_id, None, Some(100), Some(0), None, &Default::default(), false)?;
+        let response = self.client.list_documents(
+            bank_id,
+            None,
+            Some(100),
+            Some(0),
+            None,
+            &Default::default(),
+            false,
+        )?;
         self.documents = rows_as_maps(&response.items)?;
 
         normalize_headered_selection(&mut self.documents_state, self.documents.len());
@@ -363,6 +369,7 @@ impl App {
                         // See memory.rs: set per bank, not per CLI call.
                         reflect_search_observations_max_tokens: None,
                         reflect_search_observations_include_entities: None,
+                        abstain: false,
                         reflect_search_mental_models_max_tokens: None,
                     };
 

@@ -12,14 +12,14 @@
  * interpolate `${workspaceFolder}` in `args`, so the installer passes the open workspace as
  * argv[2] rather than as a Hindsight env setting.
  */
-import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { type Config } from "./core/config";
+import { type Config, isLive } from "./core/config";
+import { isEntryPoint } from "./core/entry-point";
 import { resolveHostMemory } from "./core/host-client";
 import { HindsightClient } from "./core/hindsight";
-import { buildPageTools, type ToolSpec } from "./core/page-tools";
+import { buildLiveTools, buildPageTools, type ToolSpec } from "./core/page-tools";
 import { buildPageTrigger } from "./core/missions";
 import { buildRetainStamp } from "./core/retain-stamp";
 import { RuntimeCore } from "./core/runtime";
@@ -29,7 +29,8 @@ import { PRIME_AGENT_HARNESS, primeSession, startPrimeWriteBack } from "./prime-
  * Which tools this server should expose for a given config. Pure + SDK-free so the
  * disabled-flag behavior is unit-testable without spinning up a real MCP host: a disabled
  * Hindsight (mirrors the hooks' `cfg.disabled` check) exposes NO tools — the server still
- * connects, it just has nothing registered.
+ * connects, it just has nothing registered. A live session exposes two reads (recall and reflect,
+ * observations only): memory speaks through the session's thoughts, and the agent can ask.
  */
 export function selectTools(
   cfg: Config,
@@ -39,18 +40,22 @@ export function selectTools(
 ): ToolSpec[] {
   const cwd = opts.cwd ?? process.cwd();
   const harness = opts.harness ?? cfg.harness;
-  return cfg.disabled
-    ? []
-    : buildPageTools(client, bankId, {
-        repoDir: cwd,
-        harness,
-        pageTrigger: buildPageTrigger(cfg),
-        reflectTimeoutMs: cfg.reflectToolTimeoutMs,
-        reflectBudget: cfg.reflectBudget,
-        toolGuideExtra: cfg.toolGuideExtra,
-        writeTools: cfg.writeTools,
-        stampFor: () => buildRetainStamp(cfg, { directory: cwd, harness, bankId }),
-      });
+  if (cfg.disabled) return [];
+  if (isLive(cfg, harness))
+    return buildLiveTools(client, {
+      reflectTimeoutMs: cfg.reflectToolTimeoutMs,
+      reflectBudget: cfg.reflectBudget,
+    });
+  return buildPageTools(client, bankId, {
+    repoDir: cwd,
+    harness,
+    pageTrigger: buildPageTrigger(cfg),
+    reflectTimeoutMs: cfg.reflectToolTimeoutMs,
+    reflectBudget: cfg.reflectBudget,
+    toolGuideExtra: cfg.toolGuideExtra,
+    writeTools: cfg.writeTools,
+    stampFor: () => buildRetainStamp(cfg, { directory: cwd, harness, bankId }),
+  });
 }
 
 /**
@@ -160,9 +165,10 @@ async function main() {
   }
 }
 
-// Only auto-run when this file is executed directly (e.g. `node dist/mcp-server.js`) — importing
-// it (as src/mcp-server.test.ts does) must not start a real server.
-if (process.argv[1] && process.argv[1] === fileURLToPath(import.meta.url)) {
+// Only auto-run when this file is executed directly (e.g. `node dist/mcp-server.js`, also through a
+// symlinked dir — see isEntryPoint) — importing it (as src/mcp-server.test.ts does) must not start
+// a real server.
+if (isEntryPoint(import.meta.url)) {
   main().catch((e) => {
     console.error("hindsight mcp-server failed:", e);
     process.exit(1);

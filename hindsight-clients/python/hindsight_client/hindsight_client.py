@@ -62,6 +62,7 @@ from hindsight_client_api.api import (
     monitoring_api,
     operations_api,
     pages_api,
+    sessions_api,
     webhooks_api,
 )
 from hindsight_client_api.models import (
@@ -71,6 +72,8 @@ from hindsight_client_api.models import (
     retain_request,
 )
 from hindsight_client_api.models.bank_profile_response import BankProfileResponse
+from hindsight_client_api.models.delete_documents_request import DeleteDocumentsRequest
+from hindsight_client_api.models.delete_documents_response import DeleteDocumentsResponse
 from hindsight_client_api.models.create_knowledge_bank_request import CreateKnowledgeBankRequest
 from hindsight_client_api.models.file_retain_response import FileRetainResponse
 from hindsight_client_api.models.get_memory_units_request import GetMemoryUnitsRequest
@@ -307,6 +310,7 @@ class Hindsight:
         - ``client.mental_models``: Mental model management (MentalModelsApi)
         - ``client.directives``: Directive management (DirectivesApi)
         - ``client.operations``: Async operation tracking (OperationsApi)
+        - ``client.sessions``: Live sessions and the memory watcher's notes (SessionsApi)
         - ``client.webhooks``: Webhook management (WebhooksApi)
         - ``client.files``: File upload (FilesApi)
         - ``client.knowledge_banks``: Knowledge banks (KnowledgeBanksApi)
@@ -320,6 +324,7 @@ class Hindsight:
         timeout: float = 300.0,
         user_agent: str | None = None,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        rest_client: Any | None = None,
     ):
         """
         Initialize the Hindsight client.
@@ -337,12 +342,19 @@ class Hindsight:
                 when the server reports it is at capacity (429/503). 1 disables
                 retrying. Waits honour ``Retry-After`` and are jittered; writes are
                 never retried here.
+            rest_client: Optional transport for the generated API calls, passed to
+                ``hindsight_client_api.ApiClient`` (see its docstring for the
+                ``request()``/``close()`` contract). Use it to send on your own HTTP
+                stack, e.g. an httpx client whose lifecycle you manage. It is yours
+                to close: ``close()``/``aclose()`` leave it open. The bank create and
+                config helpers and archive downloads still open their own aiohttp
+                session per call, closed before the call returns.
         """
         # Generated routes already start with a slash, like the handwritten bank
         # routes. Normalize once so a URL copied with a trailing slash works for both.
         base_url = base_url.rstrip("/")
         config = hindsight_client_api.Configuration(host=base_url, access_token=api_key)
-        self._api_client = hindsight_client_api.ApiClient(config)
+        self._api_client = hindsight_client_api.ApiClient(config, rest_client=rest_client)
         # Prefix rather than replace, so the server still learns the client version behind an
         # integration. Before, a caller's value replaced the default and the version was lost.
         self._api_client.user_agent = f"{user_agent} {DEFAULT_USER_AGENT}" if user_agent else DEFAULT_USER_AGENT
@@ -367,6 +379,7 @@ class Hindsight:
         self._documents_api = documents_api.DocumentsApi(self._api_client)
         self._entities_api = entities_api.EntitiesApi(self._api_client)
         self._operations_api = operations_api.OperationsApi(self._api_client)
+        self._sessions_api = sessions_api.SessionsApi(self._api_client)
         self._webhooks_api = webhooks_api.WebhooksApi(self._api_client)
         self._monitoring_api = monitoring_api.MonitoringApi(self._api_client)
         self._audit_api = audit_api.AuditApi(self._api_client)
@@ -462,6 +475,11 @@ class Hindsight:
     def operations(self) -> operations_api.OperationsApi:
         """Low-level Operations API — get status, list, cancel, retry async operations."""
         return self._operations_api
+
+    @property
+    def sessions(self) -> sessions_api.SessionsApi:
+        """Low-level Sessions API — stream a live conversation in, get the memory watcher's notes back."""
+        return self._sessions_api
 
     @property
     def webhooks(self) -> webhooks_api.WebhooksApi:
@@ -818,6 +836,7 @@ class Hindsight:
         exclude_mental_model_ids: list[str] | None = None,
         reflect_search_observations_max_tokens: int | None = None,
         reflect_search_observations_include_entities: bool | None = None,
+        abstain: bool = False,
         reflect_search_mental_models_max_tokens: int | None = None,
     ) -> ReflectResponse:
         """
@@ -856,6 +875,9 @@ class Hindsight:
             reflect_search_observations_include_entities: Whether search_observations attaches
                 resolved entity names, which can be over half the tool payload. None uses the
                 bank default (enabled).
+            abstain: Allow an empty answer: when memory holds nothing that answers the query, the
+                response has empty ``text`` and ``abstained=True`` instead of reflect searching on or
+                failing (default: False).
             reflect_search_mental_models_max_tokens: Token budget for the mental models the
                 agent's search_mental_models calls return in full. The best-ranked one is always in
                 full; the rest that do not fit come back as a snippet. None uses the bank's
@@ -886,6 +908,7 @@ class Hindsight:
                 exclude_mental_model_ids=exclude_mental_model_ids,
                 reflect_search_observations_max_tokens=reflect_search_observations_max_tokens,
                 reflect_search_observations_include_entities=reflect_search_observations_include_entities,
+                abstain=abstain,
                 reflect_search_mental_models_max_tokens=reflect_search_mental_models_max_tokens,
             )
         )
@@ -1104,6 +1127,72 @@ class Hindsight:
             offset=offset,
             cursor=cursor,
             _request_timeout=self._timeout,
+        )
+
+    def delete_documents(
+        self,
+        bank_id: str,
+        document_ids: list[str] | None = None,
+        id_prefix: str | None = None,
+        tags: list[str] | None = None,
+        tags_match: str | None = None,
+        metadata: dict[str, str] | None = None,
+        dry_run: bool = False,
+    ) -> DeleteDocumentsResponse:
+        """
+        Delete documents in bulk (sync wrapper — prefer :meth:`adelete_documents` in async code).
+
+        See :meth:`adelete_documents` for the full argument and return documentation.
+        """
+        return _run_async(
+            self.adelete_documents(
+                bank_id=bank_id,
+                document_ids=document_ids,
+                id_prefix=id_prefix,
+                tags=tags,
+                tags_match=tags_match,
+                metadata=metadata,
+                dry_run=dry_run,
+            )
+        )
+
+    async def adelete_documents(
+        self,
+        bank_id: str,
+        document_ids: list[str] | None = None,
+        id_prefix: str | None = None,
+        tags: list[str] | None = None,
+        tags_match: str | None = None,
+        metadata: dict[str, str] | None = None,
+        dry_run: bool = False,
+    ) -> DeleteDocumentsResponse:
+        """Delete every document matching a filter (async — preferred over :meth:`delete_documents`).
+
+        All given filters must match, and at least one is required.
+
+        Args:
+            bank_id: The memory bank ID
+            document_ids: Only these document ids
+            id_prefix: Documents whose id starts with this (case-sensitive, literal)
+            tags: Documents carrying these tags, matched per ``tags_match``
+            tags_match: 'any', 'all', 'any_strict' (server default), 'all_strict' or 'exact'
+            metadata: Documents whose retain metadata has every one of these key/value pairs
+            dry_run: Only count what would be deleted; change nothing
+
+        Returns:
+            DeleteDocumentsResponse: ``counts`` on a dry run, otherwise the background
+            operation's ``operation_id``
+        """
+        request = DeleteDocumentsRequest(
+            document_ids=document_ids,
+            id_prefix=id_prefix,
+            tags=tags,
+            metadata=metadata,
+            dry_run=dry_run,
+            **({"tags_match": tags_match} if tags_match else {}),
+        )
+        return await self._documents_api.delete_documents(
+            bank_id=bank_id, delete_documents_request=request, _request_timeout=self._timeout
         )
 
     def create_bank(
@@ -1643,7 +1732,6 @@ class Hindsight:
         request_obj = recall_request.RecallRequest(
             query=query,
             types=types,
-            prefer_observations=prefer_observations,
             rerank=rerank_obj,
             budget=budget,
             max_tokens=max_tokens,
@@ -1656,6 +1744,10 @@ class Hindsight:
             min_scores=min_scores_obj,
             temporal_window=temporal_window_obj,
         )
+        # Set only when given: servers 0.8.4 to 1.0.0 declare prefer_observations as a plain bool and
+        # answer 422 to null, which the model serializes for any field passed explicitly as None.
+        if prefer_observations is not None:
+            request_obj.prefer_observations = prefer_observations
 
         return await _retry_on_capacity(
             lambda: self._memory_api.recall_memories(bank_id, request_obj, _request_timeout=self._timeout),
@@ -1683,6 +1775,7 @@ class Hindsight:
         exclude_mental_model_ids: list[str] | None = None,
         reflect_search_observations_max_tokens: int | None = None,
         reflect_search_observations_include_entities: bool | None = None,
+        abstain: bool = False,
         reflect_search_mental_models_max_tokens: int | None = None,
     ) -> ReflectResponse:
         """
@@ -1721,6 +1814,9 @@ class Hindsight:
             reflect_search_observations_include_entities: Whether search_observations attaches
                 resolved entity names, which can be over half the tool payload. None uses the
                 bank default (enabled).
+            abstain: Allow an empty answer: when memory holds nothing that answers the query, the
+                response has empty ``text`` and ``abstained=True`` instead of reflect searching on or
+                failing (default: False).
             reflect_search_mental_models_max_tokens: Token budget for the mental models the
                 agent's search_mental_models calls return in full. The best-ranked one is always in
                 full; the rest that do not fit come back as a snippet. None uses the bank's
@@ -1756,6 +1852,7 @@ class Hindsight:
             exclude_mental_model_ids=exclude_mental_model_ids,
             reflect_search_observations_max_tokens=reflect_search_observations_max_tokens,
             reflect_search_observations_include_entities=reflect_search_observations_include_entities,
+            abstain=abstain or None,
             reflect_search_mental_models_max_tokens=reflect_search_mental_models_max_tokens,
         )
 
@@ -1918,6 +2015,7 @@ class Hindsight:
         tags: list[str] | None = None,
         tags_match: str | None = None,
         tag_groups: list[dict[str, Any]] | None = None,
+        min_scores: dict[str, float] | None = None,
     ):
         """
         Hybrid search over mental models (sync wrapper — prefer :meth:`asearch_mental_models` in async code).
@@ -1926,7 +2024,13 @@ class Hindsight:
         """
         return _run_async(
             self.asearch_mental_models(
-                bank_id=bank_id, q=q, limit=limit, tags=tags, tags_match=tags_match, tag_groups=tag_groups
+                bank_id=bank_id,
+                q=q,
+                limit=limit,
+                tags=tags,
+                tags_match=tags_match,
+                tag_groups=tag_groups,
+                min_scores=min_scores,
             )
         )
 
@@ -1938,6 +2042,7 @@ class Hindsight:
         tags: list[str] | None = None,
         tags_match: str | None = None,
         tag_groups: list[dict[str, Any]] | None = None,
+        min_scores: dict[str, float] | None = None,
     ):
         """
         Hybrid search over all of a bank's mental models, the ones behind pages included
@@ -1951,6 +2056,9 @@ class Hindsight:
             tags_match: 'any', 'all', 'any_strict', 'all_strict' or 'exact' (server default 'any',
                 which also returns untagged mental models)
             tag_groups: Compound boolean tag filter, same shape as recall's ``tag_groups``
+            min_scores: Score floors, same shape as recall's ``min_scores``, e.g. ``{"semantic": 0.5}``.
+                Only ``semantic`` (vector similarity, 0-1) and ``keyword`` (BM25) apply, each dropping
+                results only from its own half of the search; ``reranker``/``final`` are refused (400).
 
         Returns:
             MentalModelSearchResponse with ranked results
@@ -1962,6 +2070,7 @@ class Hindsight:
             tags=tags,
             tags_match=tags_match,
             tag_groups=json.dumps(tag_groups) if tag_groups else None,
+            min_scores=json.dumps(min_scores) if min_scores else None,
             _request_timeout=self._timeout,
         )
 
@@ -2383,6 +2492,7 @@ class Hindsight:
         tags: list[str] | None = None,
         tags_match: str | None = None,
         tag_groups: list[dict[str, Any]] | None = None,
+        min_scores: dict[str, float] | None = None,
     ):
         """
         Hybrid search over pages (sync wrapper — prefer :meth:`asearch_pages` in async code).
@@ -2391,7 +2501,13 @@ class Hindsight:
         """
         return _run_async(
             self.asearch_pages(
-                bank_id=bank_id, q=q, limit=limit, tags=tags, tags_match=tags_match, tag_groups=tag_groups
+                bank_id=bank_id,
+                q=q,
+                limit=limit,
+                tags=tags,
+                tags_match=tags_match,
+                tag_groups=tag_groups,
+                min_scores=min_scores,
             )
         )
 
@@ -2403,6 +2519,7 @@ class Hindsight:
         tags: list[str] | None = None,
         tags_match: str | None = None,
         tag_groups: list[dict[str, Any]] | None = None,
+        min_scores: dict[str, float] | None = None,
     ):
         """
         Hybrid search over pages (async — preferred over :meth:`search_pages`).
@@ -2415,6 +2532,9 @@ class Hindsight:
             tags_match: 'any', 'all', 'any_strict', 'all_strict' or 'exact' (server default 'any',
                 which also returns untagged pages)
             tag_groups: Compound boolean tag filter, same shape as recall's ``tag_groups``
+            min_scores: Score floors, same shape as recall's ``min_scores``, e.g. ``{"semantic": 0.5}``.
+                Only ``semantic`` (vector similarity, 0-1) and ``keyword`` (BM25) apply, each dropping
+                results only from its own half of the search; ``reranker``/``final`` are refused (400).
 
         Returns:
             PageSearchResponse with ranked results
@@ -2426,6 +2546,7 @@ class Hindsight:
             tags=tags,
             tags_match=tags_match,
             tag_groups=json.dumps(tag_groups) if tag_groups else None,
+            min_scores=json.dumps(min_scores) if min_scores else None,
             _request_timeout=self._timeout,
         )
 
@@ -3715,6 +3836,7 @@ class Hindsight:
         # Retain settings
         retain_mission: str | None = None,
         retain_extraction_mode: str | None = None,
+        retain_chunking: str | None = None,
         retain_custom_instructions: str | None = None,
         retain_chunk_size: int | None = None,
         retain_structured_chunk_size: int | None = None,
@@ -3738,6 +3860,7 @@ class Hindsight:
         consolidation_use_decision_model: bool | None = None,
         consolidation_llm_parallelism: int | None = None,
         consolidation_max_memories_per_round: int | None = None,
+        session_learn_rules: bool | None = None,
         mental_model_min_refresh_interval_seconds: int | None = None,
         page_default_trigger: dict[str, Any] | None = None,
         knowledge_page_default_trigger: dict[str, Any] | None = None,  # deprecated alias, remove in 2.x
@@ -3785,6 +3908,11 @@ class Hindsight:
         # Security / audit
         memory_defense: dict[str, Any] | None = None,
         audit_log_enabled: bool | None = None,
+        # A new session's flags (when its first append does not set them)
+        session_document: bool | None = None,
+        session_thoughts: bool | None = None,
+        session_drop_saved_turns: bool | None = None,
+        session_index_tool_output: bool | None = None,
     ) -> dict[str, Any]:
         """
         Update configuration overrides for a bank (sync wrapper — prefer :meth:`aupdate_bank_config` in async code).
@@ -3798,6 +3926,7 @@ class Hindsight:
                 reflect_source_facts_max_tokens=reflect_source_facts_max_tokens,
                 retain_mission=retain_mission,
                 retain_extraction_mode=retain_extraction_mode,
+                retain_chunking=retain_chunking,
                 retain_custom_instructions=retain_custom_instructions,
                 retain_chunk_size=retain_chunk_size,
                 retain_structured_chunk_size=retain_structured_chunk_size,
@@ -3819,6 +3948,7 @@ class Hindsight:
                 consolidation_use_decision_model=consolidation_use_decision_model,
                 consolidation_llm_parallelism=consolidation_llm_parallelism,
                 consolidation_max_memories_per_round=consolidation_max_memories_per_round,
+                session_learn_rules=session_learn_rules,
                 mental_model_min_refresh_interval_seconds=mental_model_min_refresh_interval_seconds,
                 page_default_trigger=page_default_trigger,
                 knowledge_page_default_trigger=knowledge_page_default_trigger,  # deprecated alias, remove in 2.x
@@ -3859,6 +3989,10 @@ class Hindsight:
                 llm_gemini_safety_settings=llm_gemini_safety_settings,
                 memory_defense=memory_defense,
                 audit_log_enabled=audit_log_enabled,
+                session_document=session_document,
+                session_thoughts=session_thoughts,
+                session_drop_saved_turns=session_drop_saved_turns,
+                session_index_tool_output=session_index_tool_output,
             )
         )
 
@@ -3872,6 +4006,7 @@ class Hindsight:
         # Retain settings
         retain_mission: str | None = None,
         retain_extraction_mode: str | None = None,
+        retain_chunking: str | None = None,
         retain_custom_instructions: str | None = None,
         retain_chunk_size: int | None = None,
         retain_structured_chunk_size: int | None = None,
@@ -3895,6 +4030,7 @@ class Hindsight:
         consolidation_use_decision_model: bool | None = None,
         consolidation_llm_parallelism: int | None = None,
         consolidation_max_memories_per_round: int | None = None,
+        session_learn_rules: bool | None = None,
         mental_model_min_refresh_interval_seconds: int | None = None,
         page_default_trigger: dict[str, Any] | None = None,
         knowledge_page_default_trigger: dict[str, Any] | None = None,  # deprecated alias, remove in 2.x
@@ -3942,6 +4078,11 @@ class Hindsight:
         # Security / audit
         memory_defense: dict[str, Any] | None = None,
         audit_log_enabled: bool | None = None,
+        # A new session's flags (when its first append does not set them)
+        session_document: bool | None = None,
+        session_thoughts: bool | None = None,
+        session_drop_saved_turns: bool | None = None,
+        session_index_tool_output: bool | None = None,
     ) -> dict[str, Any]:
         """
         Update configuration overrides for a bank (async — preferred over :meth:`update_bank_config`).
@@ -3955,6 +4096,7 @@ class Hindsight:
                 during reflect. -1 to disable (default: -1).
             retain_mission: Steers what gets extracted during retain().
             retain_extraction_mode: Fact extraction mode: 'concise', 'verbose', or 'custom'.
+            retain_chunking: How retain cuts a document before extraction (experimental): 'fixed' or 'scan'.
             retain_custom_instructions: Custom extraction prompt (only active when mode is 'custom').
             retain_chunk_size: Target maximum characters for each content chunk during retain.
             retain_structured_chunk_size: Maximum characters for a single JSONL line or conversation
@@ -3985,6 +4127,8 @@ class Hindsight:
                 restatements, new facts and chatter before the consolidation LLM call.
             consolidation_llm_parallelism: Concurrent LLM calls during consolidation.
             consolidation_max_memories_per_round: Memories consolidated per round.
+            session_learn_rules: Turn what agents say about session thoughts into rules
+                (mental models) that later sessions read.
             mental_model_min_refresh_interval_seconds: Debounce between mental-model refreshes.
             reflect_default_options: Default reflect options for this bank, applied whenever a
                 reflect request leaves the option unset (mental-model refreshes use their trigger):
@@ -4043,6 +4187,10 @@ class Hindsight:
                 ``{"category": ..., "threshold": ...}`` dicts (the shape the provider takes).
             memory_defense: Memory-defense (prompt-injection / secret redaction) settings.
             audit_log_enabled: Write an audit log entry for each operation on this bank.
+            session_document: New sessions are saved into their document (memories extracted).
+            session_thoughts: New sessions are followed live and get thoughts back.
+            session_drop_saved_turns: New sessions delete their turns once saved into the document.
+            session_index_tool_output: New sessions make tool outputs searchable.
 
         Returns:
             dict with ``bank_id``, ``config`` (fully resolved), and ``overrides`` (bank-level only)
@@ -4054,6 +4202,7 @@ class Hindsight:
                 "reflect_source_facts_max_tokens": reflect_source_facts_max_tokens,
                 "retain_mission": retain_mission,
                 "retain_extraction_mode": retain_extraction_mode,
+                "retain_chunking": retain_chunking,
                 "retain_custom_instructions": retain_custom_instructions,
                 "retain_chunk_size": retain_chunk_size,
                 "retain_structured_chunk_size": retain_structured_chunk_size,
@@ -4075,6 +4224,7 @@ class Hindsight:
                 "consolidation_use_decision_model": consolidation_use_decision_model,
                 "consolidation_llm_parallelism": consolidation_llm_parallelism,
                 "consolidation_max_memories_per_round": consolidation_max_memories_per_round,
+                "session_learn_rules": session_learn_rules,
                 "mental_model_min_refresh_interval_seconds": mental_model_min_refresh_interval_seconds,
                 "page_default_trigger": _renamed_arg(
                     page_default_trigger,
@@ -4119,6 +4269,10 @@ class Hindsight:
                 "llm_gemini_safety_settings": llm_gemini_safety_settings,
                 "memory_defense": memory_defense,
                 "audit_log_enabled": audit_log_enabled,
+                "session_document": session_document,
+                "session_thoughts": session_thoughts,
+                "session_drop_saved_turns": session_drop_saved_turns,
+                "session_index_tool_output": session_index_tool_output,
             }.items()
             if v is not None
         }

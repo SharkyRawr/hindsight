@@ -26,11 +26,11 @@
 import { existsSync } from "node:fs";
 import { deriveBankIdOrSkip } from "./bank";
 import type { Config } from "./config";
-import { applyBankConfig, loadConfig } from "./config";
+import { applyBankConfig, loadConfig, isLive } from "./config";
 import { diag, diagFilePath, readHookEvent } from "./diag";
 import { describeError, log, setLogLevel } from "./log";
 import { startBackgroundSeed } from "./seed";
-import { stripInjectedMemory } from "./transcript-util";
+import { promptQuery, stripInjectedMemory } from "./transcript-util";
 import type { ClientOpts } from "./hindsight";
 import { HindsightClient, ReflectError } from "./hindsight";
 import { brandWord } from "./brand";
@@ -55,6 +55,8 @@ import {
 } from "./session-cache";
 import { appendJournalTurn, journalPath } from "./turn-journal";
 import { resolveRecallTags } from "./retain-stamp";
+import { notesKey, startSync } from "./live-entry";
+import { commandHeaders } from "./header-command";
 
 export interface HookEventFields {
   prompt?: string;
@@ -83,6 +85,14 @@ export interface HookSpec {
   /** The host paints terminal color codes in `notice` (Claude Code does). Left unset, the notice
    *  is plain text: a host that does not paint them shows the raw codes as text (#6502). */
   color?: boolean;
+  /** The host hands the SessionStart hook's context to the model, and nothing resets the turn count
+   *  without a fresh SessionStart (a host that reports a compaction re-runs it with `source:
+   *  "compact"`). That context already carries the full tool guide, so when this session's
+   *  SessionStart delivered it (SessionCache.preambleDelivered), the turn-1 roster refresh would
+   *  send it a second time (#7222) — and on Claude Code push the turn-1 block past its inline
+   *  limit, so the memories never reached the model. Unset (Grok, Kimi, Antigravity, Cursor): turn
+   *  1's refresh is the model's only copy of the guide, so it stays. */
+  sessionStartReachesModel?: boolean;
   /** For a host that only hands a TOOL hook's context to the model (Grok Build, #5467): the
    *  turn's context is stashed for the session instead of emitted, and the next event this
    *  accepts (a tool hook routed to the same entry) delivers it once through `emit`. */
@@ -230,6 +240,11 @@ export interface HookOutput {
    *  SessionStart preamble from this too, so a turn can no longer be told both "no pages yet" and
    *  a list of pages in the same context (#4607). Empty also signals a bank the engine never built. */
   pages: PageRef[];
+  /** This session's turn number, from the session cache (1 on its first prompt, and again after a
+   *  compaction resets the cache). Plugin hosts gate their once-per-session preamble on it: an
+   *  in-process counter restarted at 1 with the host and re-sent the preamble into a resumed
+   *  session (#7039). */
+  turns: number;
 }
 
 /**
@@ -243,10 +258,13 @@ export async function buildHookOutput(args: {
   client: HookClient;
   cacheFile: string;
   /** The caller injects the full page preamble on turn 1 (plugin hosts), which already carries
-   *  the roster and tool guide, so the turn-1 roster refresh would repeat it (#5977). Hook
-   *  harnesses leave it off: some (Grok) never hand the SessionStart text to the model, so the
-   *  turn-1 refresh is their only copy of the guide. */
+   *  the roster and tool guide, so the turn-1 roster refresh would repeat it (#5977). Hook hosts
+   *  use `sessionStartReachesModel` below instead. */
   preambleOnFirstTurn?: boolean;
+  /** HookSpec.sessionStartReachesModel: counts as preambleOnFirstTurn when THIS session's
+   *  SessionStart recorded that it delivered the preamble. A session that predates the install, or
+   *  whose SessionStart was killed or failed, gets the guide from the turn-1 refresh as before. */
+  sessionStartReachesModel?: boolean;
   /** Paint the brand word in the notice — HookSpec.color. */
   color?: boolean;
 }): Promise<HookOutput> {
@@ -260,13 +278,18 @@ export async function buildHookOutput(args: {
 
   const cached = readSessionCache(cacheFile);
   const turns = (cached.turns ?? 0) + 1;
+  const preambleOnFirstTurn =
+    args.preambleOnFirstTurn === true ||
+    (args.sessionStartReachesModel === true && cached.preambleDelivered === true);
 
   // ── page roster (ids + titles only): refreshed on the cadence ────────
   // Started HERE, alongside the auto-inject below, which it does not depend on, and bounded by
   // injectTimeoutMs. Run after reflect with no limit, it pushed the hook past the host's 30s
   // window, which then discarded the whole turn's output (#6167).
+  // A live session has no memory tools (see mcp-server.ts): no roster or tool guide to refresh.
+  const live = isLive(cfg, harness);
   const cadence = cfg.pageRefreshEveryTurns;
-  const stale = !cached.pages || (cadence > 0 && turns - cached.pages.atTurn >= cadence);
+  const stale = !live && (!cached.pages || (cadence > 0 && turns - cached.pages.atTurn >= cadence));
   const rosterT0 = Date.now();
   const roster = stale
     ? client
@@ -426,11 +449,11 @@ export async function buildHookOutput(args: {
   // hindsight_search_pages when a question warrants it — an unprompted injection on
   // every turn (even a plain "yes") read as phantom research. The roster below keeps the tool
   // and the page names in front of the agent.
-  if (cadence > 0 && turns % cadence === 0 && !(turns === 1 && args.preambleOnFirstTurn)) {
-    // The full guide goes out once per session: in the turn-1 preamble on plugin hosts, else in the
-    // FIRST refresh — hook hosts' copy, since some never show SessionStart text to the model. Later
+  if (!live && cadence > 0 && turns % cadence === 0 && !(turns === 1 && preambleOnFirstTurn)) {
+    // The full guide goes out once per session: in the preamble the model got before turn 1 (plugin
+    // hosts, and hook hosts whose SessionStart text reaches it), else in the FIRST refresh. Later
     // refreshes are one line: re-sending ~5 KB the model already has was 90% of each block (#6597).
-    const short = args.preambleOnFirstTurn === true || turns > cadence;
+    const short = preambleOnFirstTurn || turns > cadence;
     blocks.push(buildRosterRefresh(pages, { ...toolGuideOpts(cfg), short }));
   }
   const kept = blocks.filter(Boolean);
@@ -443,7 +466,7 @@ export async function buildHookOutput(args: {
     // Silent: the session still got memory, just not a synthesis. The notice used to say which
     // source answered and point at the diag file, but that read as an error on a turn that
     // worked; reflect_failed + reflect_fallback_* in the diag trail carry the details.
-  } else if (reflectRanThisTurn && reflectAnswer && !refreshing) {
+  } else if (cfg.showHookNotices && reflectRanThisTurn && reflectAnswer && !refreshing) {
     // A refresh (autoInjectEveryTurns) stays silent: a notice every few turns is noise, not news.
     const q = prompt.replace(/\s+/g, " ").trim();
     const excerpt = q.length > 48 ? `${q.slice(0, 48)}…` : q;
@@ -463,7 +486,7 @@ export async function buildHookOutput(args: {
     notice = `${brandWord(args.color === true)} · no memory this turn — see ${diagFilePath()}`;
   }
 
-  return { context: kept.length ? kept.join("\n\n") : undefined, notice, pages };
+  return { context: kept.length ? kept.join("\n\n") : undefined, notice, pages, turns };
 }
 
 /** Run one hook invocation: stdin event in, (maybe) an injection object on stdout. */
@@ -517,17 +540,40 @@ export async function runHook(
   cfg = resolved.cfg;
   const bankId = resolved.bankId;
   if (cfg.disabled) {
-    log.debug(spec.harness, "hook skipped: bank disabled via banks override", { bank: bankId });
+    log.debug(
+      spec.harness,
+      "hook skipped: memory off for this directory (disabled, optInOnly, requireGitRepo or a banks override)",
+      { bank: bankId }
+    );
     return;
+  }
+  // The live session on a session: the request goes to the session at once, so its heads-up
+  // check starts while the agent reads its first files rather than at its first tool call; and a
+  // note still waiting (written after the last tool call of the previous turn) goes out with it.
+  let liveNotes: string | undefined;
+  // Not on Claude Code's `source: "poll_event"` prompt (Code Mode firing the hook again when
+  // background code settles, with the code's output as `prompt`): syncing it stored command output
+  // as something the user said.
+  if (isLive(cfg, spec.harness) && sessionId && ev.source !== "poll_event") {
+    const transcriptPath = (ev as { transcript_path?: unknown }).transcript_path;
+    startSync(spec.harness, {
+      session_id: sessionId,
+      transcript_path: typeof transcriptPath === "string" ? transcriptPath : undefined,
+      cwd,
+      prompt,
+    });
+    liveNotes = takePendingContext(notesKey(spec.harness), sessionId);
   }
   const client = makeClient({
     apiUrl: cfg.apiUrl,
     apiToken: cfg.apiToken,
     headers: cfg.apiHeaders,
+    headersProvider: commandHeaders(cfg.apiHeadersCommand),
     bank: bankId,
     maxParallelRetains: cfg.maxParallelRetains,
     observationScopes: cfg.observationScopes,
     pageSearchLimit: cfg.pageSearchLimit,
+    pageSearchMinScores: cfg.pageSearchMinScores,
     recallOptions: cfg.recallOptions,
     recallTags: resolveRecallTags(cfg.recallTags, {
       directory: cwd,
@@ -550,11 +596,14 @@ export async function runHook(
 
   const output = await buildHookOutput({
     harness: spec.harness,
-    prompt,
+    // Searched with the user's words, not a host's banner ahead of them (#7063). The journal and the
+    // live session above keep the prompt as said: what is retained does not change.
+    prompt: promptQuery(prompt, cfg.injectQueryStrip),
     cfg,
     client,
     cacheFile,
     color: spec.color,
+    sessionStartReachesModel: spec.sessionStartReachesModel,
   });
   // Mid-session heal: a bank with ZERO pages means the engine never built it (e.g. the session
   // predates the install, so no SessionStart and the first-prompt net already passed). Fire the
@@ -562,7 +611,7 @@ export async function runHook(
   if (cfg.autoSeed !== false && client.pagesSupported !== false && output.pages.length === 0) {
     startBackgroundSeed(cwd, { limit: cfg.seedLimit, harness: spec.harness });
   }
-  let context = output.context;
+  let context = [liveNotes, output.context].filter(Boolean).join("\n\n") || undefined;
   if (context && spec.toolHook && sessionId) {
     stashPendingContext(spec.harness, sessionId, context);
     context = undefined;

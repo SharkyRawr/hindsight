@@ -43,7 +43,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, TypeVar
 
 from opentelemetry import trace as otel_trace
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..schema_context import get_current_bank_id
 from ..tracing import get_span_recorder
@@ -191,6 +191,46 @@ def add_provider_input_tokens(count: int | None) -> None:
         sink.count += count
 
 
+@dataclass
+class _TracedModelCall:
+    """The embedding or rerank call :func:`trace_model_call` is tracing, for its retried attempts."""
+
+    provider: str
+    model: str
+    scope: str
+    input_count: int
+    request: Any
+
+
+_traced_call_ctx: ContextVar[_TracedModelCall | None] = ContextVar("hindsight_traced_model_call_ctx", default=None)
+
+
+def record_retried_model_attempt(error: BaseException, started: float) -> None:
+    """Trace an embedding or rerank attempt that failed and is about to be retried (#6630).
+
+    The traced call's own row covers only the attempt that ends it, so a retried attempt
+    was a gap in the trace with a log line to explain it, as LLM retries were before
+    ``record_retried_attempt``. ``started`` is the attempt's ``time.monotonic()`` start.
+    A no-op outside :func:`trace_model_call`. No tokens: a failed attempt reported none.
+    """
+    call = _traced_call_ctx.get()
+    if call is None:
+        return
+    get_span_recorder().record_llm_call(
+        provider=call.provider,
+        model=call.model,
+        scope=call.scope,
+        messages=[],
+        structured_input=call.request,
+        response_content=None,
+        input_tokens=0,
+        output_tokens=0,
+        duration=time.monotonic() - started,
+        error=error,
+        input_count=call.input_count,
+    )
+
+
 _T = TypeVar("_T")
 
 
@@ -215,7 +255,19 @@ async def trace_model_call(
     """
     result: Any = None
     tokens = ProviderInputTokens()
+    model = getattr(owner, "model", None)
+    if not isinstance(model, str):
+        model = getattr(owner, "model_name", None)
+    traced = _TracedModelCall(
+        # getattr: callers pass any duck-typed backend, and a trace must never fail a call.
+        provider=str(getattr(owner, "provider_name", None) or type(owner).__name__),
+        model=model if isinstance(model, str) else "",
+        scope=scope,
+        input_count=input_count,
+        request=request,
+    )
     reset = _input_tokens_ctx.set(tokens)
+    reset_traced = _traced_call_ctx.set(traced)
     started = time.monotonic()
     error: BaseException | None = None
     try:
@@ -225,14 +277,11 @@ async def trace_model_call(
         error = e
         raise
     finally:
+        _traced_call_ctx.reset(reset_traced)
         _input_tokens_ctx.reset(reset)
-        model = getattr(owner, "model", None)
-        if not isinstance(model, str):
-            model = getattr(owner, "model_name", None)
         get_span_recorder().record_llm_call(
-            # getattr: callers pass any duck-typed backend, and a trace must never fail a call.
-            provider=str(getattr(owner, "provider_name", None) or type(owner).__name__),
-            model=model if isinstance(model, str) else "",
+            provider=traced.provider,
+            model=traced.model,
             scope=scope,
             messages=[],
             structured_input=request,
@@ -576,8 +625,18 @@ class LLMRequestEntry(BaseModel):
     total_tokens: int | None
     # Arbitrary JSON (message list, string, or object) — open `Any` so the
     # OpenAPI schema stays a plain open type the Go SDK generator can model.
-    input: Any = None
-    output: Any = None
+    input: Any = Field(
+        default=None,
+        description="What was sent to the model (messages, texts or documents). In the list endpoint this is "
+        "only a preview: a value longer than 2000 bytes of JSON comes back as "
+        '`{"_truncated": true, "_original_bytes": N, "preview": "<first 2000 bytes>"}`. '
+        "GET /v1/default/banks/{bank_id}/llm-requests/{request_id} returns the full value.",
+    )
+    output: Any = Field(
+        default=None,
+        description="What the model returned. In the list endpoint this is only a preview, cut the same way as "
+        "`input`. GET /v1/default/banks/{bank_id}/llm-requests/{request_id} returns the full value.",
+    )
     error: str | None
     llm_info: dict[str, Any]
     metadata: dict[str, Any]
@@ -759,6 +818,7 @@ class LLMTraceRecorder:
         allowed_scopes: list[str],
         max_chars: int = 50000,
         excluded_scopes: list[str] | None = None,
+        metadata_only: bool = False,
     ) -> None:
         self._pool_getter = pool_getter
         self._schema_getter = schema_getter
@@ -766,6 +826,10 @@ class LLMTraceRecorder:
         self._allowed_scopes: frozenset[str] | None = frozenset(allowed_scopes) if allowed_scopes else None
         self._excluded_scopes = frozenset(excluded_scopes or ())
         self._max_chars = max_chars
+        # HINDSIGHT_API_LLM_TRACE_DETAIL=metadata: rows keep usage, timing, model and status, but
+        # no prompt, reply, request details, tool names or error message -- any of them can quote
+        # memory content.
+        self._metadata_only = metadata_only
         # Rows waiting to be written, each with the tenant schema it was recorded under: the
         # write runs on a background task, outside the request that knew the schema. A thread
         # lock, not an asyncio one: worker threads run their own event loops and record here too.
@@ -849,15 +913,34 @@ class LLMTraceRecorder:
         metadata = traced_call_metadata(ctx)
 
         llm_info: dict[str, Any] = {}
-        request_params = current_request_context()
+        request_params = None if self._metadata_only else current_request_context()
         if request_params:
             llm_info["request"] = dict(request_params)
         if finish_reason:
             llm_info["finish_reason"] = finish_reason
-        if tool_calls:
+        if tool_calls and not self._metadata_only:
             llm_info["tool_calls"] = [tc.get("name", "") for tc in tool_calls]
         if input_count is not None:
             llm_info["input_count"] = input_count
+
+        trace_input: Any = None
+        trace_output: Any = None
+        trace_error = type(error).__name__ if error is not None else None
+        if not self._metadata_only:
+            # A copy: the row is serialized later, in a background write, and the
+            # reflect loop keeps appending to this same list — its own tool call,
+            # the tool result — so a reference would record messages sent AFTER
+            # this call as if they had been part of its prompt.
+            # A call that is not a chat (decision, embedding, rerank) hands its request as a
+            # structure; ``messages`` then only carries the string form other recorders need.
+            if structured_input is not None:
+                trace_input = structured_input
+            else:
+                trace_input = list(messages) if isinstance(messages, list) else messages
+            if error is None:
+                trace_output = response_content
+            else:
+                trace_error = f"{trace_error}: {error}"
 
         record = LLMRequestRecord(
             provider=provider,
@@ -876,21 +959,9 @@ class LLMTraceRecorder:
             trace_id=ctx.trace_id if ctx else None,
             span_id=str(uuid.uuid4()),
             parent_span_id=ctx.operation_span_id if ctx else None,
-            # A copy: the row is serialized later, in a background write, and the
-            # reflect loop keeps appending to this same list — its own tool call,
-            # the tool result — so a reference would record messages sent AFTER
-            # this call as if they had been part of its prompt.
-            # A call that is not a chat (decision, embedding, rerank) hands its request as a
-            # structure; ``messages`` then only carries the string form other recorders need.
-            input=(
-                structured_input
-                if structured_input is not None
-                else list(messages)
-                if isinstance(messages, list)
-                else messages
-            ),
-            output=None if error is not None else response_content,
-            error=f"{type(error).__name__}: {error}" if error is not None else None,
+            input=trace_input,
+            output=trace_output,
+            error=trace_error,
             input_tokens=input_tokens or None,
             output_tokens=output_tokens or None,
             cached_tokens=cached_tokens or None,

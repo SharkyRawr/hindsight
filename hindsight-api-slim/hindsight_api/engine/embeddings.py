@@ -17,6 +17,7 @@ import os
 import socket
 import struct
 import threading
+import time
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
@@ -69,9 +70,10 @@ from ..config import (
     HINDSIGHT_INFERENCE_URL,
 )
 from .aiohttp_session import LoopLocal, LoopLocalSession, UpstreamHTTPError, per_phase_timeout, raise_for_status
+from .azure_entra import is_azure_entra, openai_api_key
 from .bank_attribution import apply_bank_attribution
 from .llm_interface import ProviderRateLimitResetError
-from .llm_trace import add_provider_input_tokens
+from .llm_trace import add_provider_input_tokens, record_retried_model_attempt
 from .local_device import (
     LOCAL_MODEL_BUILD_LOCK,
     align_local_model_weights,
@@ -872,6 +874,7 @@ class RemoteTEIEmbeddings(Embeddings):
         delay = self.retry_delay
 
         for attempt in range(self.max_retries + 1):
+            attempt_started = time.monotonic()
             try:
                 async with self._session.get().request(method, url, json=json) as response:
                     await raise_for_status(response)
@@ -886,6 +889,7 @@ class RemoteTEIEmbeddings(Embeddings):
                     logger.warning(
                         f"TEI request failed (attempt {attempt + 1}/{self.max_retries + 1}): {e}. Retrying in {delay}s..."
                     )
+                    record_retried_model_attempt(e, attempt_started)
                     await asyncio.sleep(delay)
                     delay *= 2  # Exponential backoff
             except UpstreamHTTPError as e:
@@ -902,6 +906,7 @@ class RemoteTEIEmbeddings(Embeddings):
                         f"TEI transient error (attempt {attempt + 1}/{self.max_retries + 1}): {e}. "
                         f"Retrying in {sleep_delay:.2f}s..."
                     )
+                    record_retried_model_attempt(e, attempt_started)
                     await asyncio.sleep(sleep_delay)
                     delay *= 2
                 else:
@@ -914,6 +919,7 @@ class RemoteTEIEmbeddings(Embeddings):
                     logger.warning(
                         f"TEI request failed (attempt {attempt + 1}/{self.max_retries + 1}): {e}. Retrying in {delay}s..."
                     )
+                    record_retried_model_attempt(e, attempt_started)
                     await asyncio.sleep(delay)
                     delay *= 2  # Exponential backoff
 
@@ -1066,7 +1072,8 @@ class OpenAIEmbeddings(Embeddings):
         """This loop's AsyncOpenAI, carrying the current ``api_key`` (a Codex refresh rotates it)."""
         assert self._clients is not None
         client = self._clients.get()
-        if client.api_key != self.api_key:
+        # An azure-entra client fetches its own Entra token per request: the sentinel is not a key to copy in.
+        if client.api_key != self.api_key and not is_azure_entra(self.api_key):
             client.api_key = self.api_key
         return client
 
@@ -1095,7 +1102,7 @@ class OpenAIEmbeddings(Embeddings):
         # An explicit timeout: the SDK default (600s per attempt) lets one stalled request
         # hold a retain for most of an hour (#5588).
         client_kwargs: dict[str, Any] = {
-            "api_key": self.api_key,
+            "api_key": openai_api_key(self.api_key),
             "max_retries": self.max_retries,
             "timeout": self.timeout,
             # Same transport identity as the LLM calls, so a gateway can attribute
@@ -2624,12 +2631,18 @@ def _create_embeddings(config: "ConfigLike") -> Embeddings:
             config,
         )
     elif provider == "local":
-        return LocalSTEmbeddings(
+        local = LocalSTEmbeddings(
             model_name=config.embeddings_local_model,
             force_cpu=config.embeddings_local_force_cpu,
             trust_remote_code=config.embeddings_local_trust_remote_code,
             max_concurrent=config.embeddings_local_max_concurrent,
         )
+        if not config.local_models_shared:
+            return local
+        # Imported here: shared_models imports this module.
+        from .shared_models import SharedLocalEmbeddings
+
+        return SharedLocalEmbeddings(local)
     elif provider == "onnx":
         return OnnxEmbeddings(
             model_id=config.embeddings_onnx_model_id,

@@ -7,6 +7,7 @@
 import { runHook, type HookSpec } from "../core/hook";
 import { claimPromptMark } from "../core/session-cache";
 import { runRetainHook, type RetainHookSpec } from "../core/retain-hook";
+import { SESSION_HARNESSES } from "../core/session-events";
 import { runSessionStartHook, type SessionStartHookSpec } from "../core/session-start";
 import { ensureTraecodeWorkspaceMcp } from "../core/traecode-mcp";
 import { codexOriginator, readCodexTranscript } from "../core/transcript-codex";
@@ -62,6 +63,9 @@ export interface HookInstallSpec {
   entry: string;
   /** In `HookHarnessSpec.timeoutUnit` — NOT always seconds. See that field. */
   timeout?: number;
+  /** Installed only when the config asks for autoInject "thoughts" (core/config.ts asksForThoughts):
+   *  the live session's tool hook would otherwise start a process on every tool call for nothing. */
+  whenThoughts?: true;
 }
 
 /**
@@ -106,6 +110,9 @@ const claudePrompt: HookSpec = {
 const codexPrompt: HookSpec = {
   ...claudePrompt,
   harness: "codex",
+  // Codex adds SessionStart `additionalContext` as developer context, and re-runs SessionStart
+  // with `source: "compact"` after a compaction (learn.chatgpt.com/docs/hooks).
+  sessionStartReachesModel: true,
   parse: (ev) => ({
     prompt: (ev.prompt as string | undefined) ?? (ev.user_prompt as string | undefined),
     cwd: ev.cwd as string | undefined,
@@ -116,6 +123,8 @@ const codexPrompt: HookSpec = {
 const dcodePrompt: HookSpec = {
   ...claudePrompt,
   harness: "dcode",
+  // "SessionStart ... can add context for the model" (docs.langchain.com, deepagents code hooks).
+  sessionStartReachesModel: true,
 };
 
 /**
@@ -128,6 +137,9 @@ const dcodePrompt: HookSpec = {
 const droidPrompt: HookSpec = {
   ...claudePrompt,
   harness: "factory-droid",
+  // SessionStart `additionalContext` "is added as context for the model", and SessionStart runs
+  // again after a compaction (docs.factory.com, hooks reference).
+  sessionStartReachesModel: true,
 };
 
 /**
@@ -150,6 +162,9 @@ const droidPrompt: HookSpec = {
 const qwenPrompt: HookSpec = {
   ...claudePrompt,
   harness: "qwen-code",
+  // SessionStart output "is added to the model context", and SessionStart runs again with
+  // `source: "compact"` (qwen-code docs/users/features/hooks.md).
+  sessionStartReachesModel: true,
   parse: (ev) => ({
     prompt: ev.submitted_prompt as string | undefined,
     cwd: ev.cwd as string | undefined,
@@ -187,6 +202,9 @@ const antigravityPrompt: HookSpec = {
   }),
 };
 
+// No sessionStartReachesModel: a compaction resets the turn count through preCompact without a new
+// sessionStart, so turn 1 after it would get no guide at all — and Cursor has dropped sessionStart's
+// `additional_context` from the model (forum.cursor.com/t/158452).
 const cursorPrompt: HookSpec = {
   harness: "cursor-cli",
   parse: (ev) => ({
@@ -199,6 +217,8 @@ const cursorPrompt: HookSpec = {
 
 const copilotPrompt: HookSpec = {
   harness: "copilot-cli",
+  // "Only `additionalContext` is consumed for `sessionStart`" (docs.github.com, CLI hooks reference).
+  sessionStartReachesModel: true,
   parse: (ev) => ({
     prompt: ev.prompt as string | undefined,
     cwd: ev.cwd as string | undefined,
@@ -218,6 +238,8 @@ const copilotPrompt: HookSpec = {
 const devinCwd = (): string => process.env.DEVIN_PROJECT_DIR || process.cwd();
 const devinPrompt: HookSpec = {
   harness: "devin-cli",
+  // SessionStart context: "Locally the agent has it from the first turn" (docs.devin.ai).
+  sessionStartReachesModel: true,
   requireCwd: true,
   parse: (ev) => ({
     prompt: ev.prompt as string | undefined,
@@ -268,6 +290,8 @@ const genieSessionStart = (harness: string): SessionStartHookSpec => {
 const geniePrompt = (harness: string): HookSpec => ({
   ...claudePrompt,
   harness,
+  // "SessionStart ... stdout is appended to the conversation context" (codebuddy.ai/workbuddy.ai).
+  sessionStartReachesModel: true,
   emit: (context, notice, ev) => ({
     ...(claudePrompt.emit(context, notice, ev) as object),
     suppressOutput: true,
@@ -304,21 +328,38 @@ export const HOOK_HARNESSES: Record<HookHarnessName, HookHarnessSpec> = {
       prompt: { event: "UserPromptSubmit", entry: "claude-hook.js", timeout: 30 },
       stop: { event: "Stop", entry: "claude-stop-hook.js", timeout: 60 },
     },
+    // The live session (autoInject: "thoughts"; installed only then, see whenThoughts). Every tool, not only edits:
+    // a heads-up must reach the agent on its first read, before it has changed anything. The hook
+    // returns in milliseconds; the sync runs detached (see core/live-entry.ts).
+    additionalHooks: [
+      {
+        event: "PostToolUse",
+        entry: SESSION_HARNESSES["claude-code"].entry,
+        timeout: 10,
+        whenThoughts: true,
+      },
+    ],
     // Claude Code paints color codes in systemMessage; hosts left without `color` get plain text,
     // since one that does not paint them shows the codes as text (#6502).
     sessionStart: { ...standardSessionStart("claude-code"), accept: notGrokHosted, color: true },
-    prompt: { ...claudePrompt, accept: notGrokHosted, color: true },
+    prompt: { ...claudePrompt, accept: notGrokHosted, color: true, sessionStartReachesModel: true },
     retain: {
       hostTimeoutSec: 60,
       harness: "claude-code",
       accept: notGrokHosted,
+      // A late session thought is shown to the user at once (`systemMessage`), and reaches the agent
+      // with the next prompt. Not `decision: "block"`: Claude Code labels that "Stop hook error".
+      stopShowsNotes: true,
       parse: (ev) => ({
         sessionId: ev.session_id as string | undefined,
         transcriptPath: ev.transcript_path as string | undefined,
         cwd: ev.cwd as string | undefined,
         // The transcript may not hold the final reply yet when Stop fires after a tool call (#5790).
         lastAssistantMessage: ev.last_assistant_message as string | undefined,
+        reply: ev.last_assistant_message as string | undefined,
       }),
+      // Prose passes through; a content-block list becomes its text.
+      readReply: dcodeAssistantText,
     },
   },
   codex: {
@@ -328,16 +369,28 @@ export const HOOK_HARNESSES: Record<HookHarnessName, HookHarnessSpec> = {
       prompt: { event: "UserPromptSubmit", entry: "codex-hook.js", timeout: 30 },
       stop: { event: "Stop", entry: "codex-stop-hook.js", timeout: 60 },
     },
+    // The live session, as on Claude Code: Codex's PostToolUse hook speaks Claude's protocol.
+    additionalHooks: [
+      {
+        event: "PostToolUse",
+        entry: SESSION_HARNESSES.codex.entry,
+        timeout: 10,
+        whenThoughts: true,
+      },
+    ],
     sessionStart: standardSessionStart("codex"),
     prompt: codexPrompt,
     retain: {
       hostTimeoutSec: 60,
       harness: "codex",
+      // Codex's Stop hook shows no message: a late note just waits for the next prompt.
       parse: (ev) => ({
         sessionId: ev.session_id as string | undefined,
         transcriptPath: ev.transcript_path as string | undefined,
         cwd: ev.cwd as string | undefined,
+        reply: ev.last_assistant_message as string | undefined,
       }),
+      readReply: dcodeAssistantText,
       readTranscript: readCodexTranscript,
       originator: codexOriginator,
     },
@@ -635,6 +688,9 @@ export const HOOK_HARNESSES: Record<HookHarnessName, HookHarnessSpec> = {
       ...claudePrompt,
       harness: "zcode",
       journalPrompt: true,
+      // SessionStart can "inject project guidelines or instructions before the first request"
+      // (zcode.z.ai/en/docs/hooks).
+      sessionStartReachesModel: true,
       parse: (ev) => ({
         prompt: (ev.prompt as string | undefined) ?? (ev.user_prompt as string | undefined),
         cwd: ev.cwd as string | undefined,
@@ -693,6 +749,9 @@ export const HOOK_HARNESSES: Record<HookHarnessName, HookHarnessSpec> = {
       ...claudePrompt,
       harness: "traecode",
       journalPrompt: true,
+      // SessionStart `additionalContext` is context given to the model (docs.trae.cn, hook
+      // configuration reference).
+      sessionStartReachesModel: true,
       // TraeCode's UserPromptSubmit payload carries `prompt` exactly like Claude Code's.
       parse: (ev) => ({
         prompt: ev.prompt as string | undefined,

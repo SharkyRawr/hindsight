@@ -15,7 +15,7 @@
  * `src/harness/registry.ts` (the persistent-plugin agents, whose id is the
  * argument their entrypoint passes to the shared factory it builds on —
  * `createPluginEntry(...)` for the opencode family, `createPiExtension(...)` for
- * the pi family). Do not add entries for
+ * the pi family, `createAmpPlugin(...)` for Amp). Do not add entries for
  * agents that cannot appear yet: an id nothing writes is a logo nothing renders.
  * When that integration gains a harness, add it here in the same change — drop
  * its icon in `public/img/harness/` (copied from
@@ -44,6 +44,7 @@ export interface HarnessLogoEntry {
 
 /** Exported for the test that checks every entry's asset is actually shipped. */
 export const HARNESS_LOGO_REGISTRY: Record<string, HarnessLogoEntry> = {
+  amp: { id: "amp", label: "Amp", src: "/img/harness/amp.svg" },
   "antigravity-cli": {
     id: "antigravity-cli",
     label: "Antigravity CLI",
@@ -90,6 +91,9 @@ export const HARNESS_LOGO_REGISTRY: Record<string, HarnessLogoEntry> = {
   // emits this id any more. The entry stays because documents retained while it
   // did are still in people's banks, and they should keep their logo.
   gemini: { id: "gemini", label: "Gemini", src: "/img/harness/gemini.svg" },
+  // Written by the Hermes integration (hindsight-integrations/hermes), not coding-agents: its
+  // live sessions carry `metadata.harness = "hermes"`.
+  hermes: { id: "hermes", label: "Hermes", src: "/img/harness/hermes.png" },
   // Not inverted: unlike the other monochrome marks this one is a filled black
   // tile with a white glyph, so it stays legible on dark — inverting it would
   // burn a white square into the row.
@@ -113,6 +117,10 @@ export const HARNESS_LOGO_REGISTRY: Record<string, HarnessLogoEntry> = {
   // for, drawn in the same monochrome style as the Prime Agent mark below (the
   // fork of pi) rather than a logo invented for it.
   pi: { id: "pi", label: "pi", src: "/img/harness/pi.svg", invertOnDark: true },
+  // No brand mark of its own: this is the "omo" text tile the docs site already uses for the omo
+  // integration (img/icons/omo.svg). A filled dark tile with light text, so it stays legible on dark
+  // without inverting.
+  omo: { id: "omo", label: "oh-my-openagent", src: "/img/harness/omo.svg" },
   "qwen-code": { id: "qwen-code", label: "Qwen Code", src: "/img/harness/qwen-code.svg" },
   "prime-agent": {
     id: "prime-agent",

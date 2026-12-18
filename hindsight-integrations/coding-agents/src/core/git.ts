@@ -16,15 +16,17 @@ import { uuidV5 } from "./uuid";
 const US = "\x1f";
 const RS = "\x1e"; // record separator between commits in gitLogText
 const GITLOG_HEAD = "gitlog-head:"; // tag naming the commit the git-log document was written at
+const GITLOG_SOURCE = "source:git-log"; // every git-log document carries it; looked up by it (#7214)
 const GITLOG_FORMAT = `--format=%h${US}%ad${US}%an${US}%s${US}%b${RS}`;
 const GITLOG_DIVIDER = "\n\n---\n\n"; // between two commit records in the git-log document
 
-function runGit(repo: string, args: string[], env?: NodeJS.ProcessEnv): string {
+function runGit(repo: string, args: string[], env?: NodeJS.ProcessEnv, timeoutMs?: number): string {
   // `log.showSignature=true` in the user's config makes `git log`/`git show` print signature
   // checks to stdout ahead of the formatted output, which we parse as data (#5269).
   return execFileSync("git", ["-C", repo, "-c", "log.showSignature=false", ...args], {
     encoding: "utf8",
     maxBuffer: 1 << 28,
+    timeout: timeoutMs,
     windowsHide: true,
     env,
     // execFileSync otherwise forwards failed git stderr into the host's TUI,
@@ -41,6 +43,15 @@ function git(repo: string, ...args: string[]): string {
  *  clone would otherwise ask its remote for it, taking seconds on every run to fail (#5606). */
 function gitLocal(repo: string, ...args: string[]): string {
   return runGit(repo, args, { ...process.env, GIT_NO_LAZY_FETCH: "1" });
+}
+
+/** `git` that gives up after `timeoutMs` (none when undefined). Throws on failure, like `git`. */
+export function gitWithTimeout(
+  repo: string,
+  timeoutMs: number | undefined,
+  ...args: string[]
+): string {
+  return runGit(repo, args, undefined, timeoutMs);
 }
 
 /** The bank-facing name for a repo — WORKTREE-AWARE (all worktrees produce the main checkout's
@@ -313,7 +324,7 @@ async function retainGitLog(
     ...new Set([
       ...(stamp?.tags ?? []),
       "source:git",
-      "source:git-log",
+      GITLOG_SOURCE,
       ...(head ? [`${GITLOG_HEAD}${head}`] : []),
     ]),
   ];
@@ -400,7 +411,7 @@ async function appendGitLog(
 ): Promise<number | null> {
   const log = opts.log ?? (() => {});
   const canonical = `gitlog:${repoNameOf(repo)}`;
-  const tags = await client.documentTags?.(canonical).catch(() => undefined);
+  const tags = await client.documentTags?.(canonical, GITLOG_SOURCE).catch(() => undefined);
   const base = tags?.find((t) => t.startsWith(GITLOG_HEAD))?.slice(GITLOG_HEAD.length);
   if (!base) return null;
   const records = gitLogRecordsSince(repo, base, head);
@@ -451,7 +462,7 @@ export async function gitLogIsCurrent(
   const canonical = `gitlog:${repoNameOf(repo)}`;
   if ((await client.listDocumentIds(`${GITLOG_HEAD}${head}`, "all_strict")).has(canonical))
     return true;
-  const tags = (await client.documentTags?.(canonical)) ?? [];
+  const tags = (await client.documentTags?.(canonical, GITLOG_SOURCE)) ?? [];
   return tags.some(
     (tag) => tag.startsWith(GITLOG_HEAD) && commitsSince(repo, tag.slice(GITLOG_HEAD.length)) === 0
   );

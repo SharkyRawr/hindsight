@@ -55,6 +55,17 @@ describe("HOOK_HARNESSES lifecycle contract", () => {
    * Asserted over the whole family rather than for Dcode alone: the next harness to surface this
    * field is by definition the one with no test of its own.
    */
+  it("hands Codex's Stop reply to the live session only, never to the write-back", () => {
+    const parsed = HOOK_HARNESSES.codex.retain.parse({
+      session_id: "s",
+      transcript_path: "/t",
+      cwd: "/c",
+      last_assistant_message: "done",
+    });
+    expect(parsed.lastAssistantMessage).toBeUndefined();
+    expect(parsed.reply).toBe("done");
+  });
+
   it("makes every harness that reads a Stop-event reply declare how to decode it", () => {
     const probe = {
       session_id: "s",
@@ -366,6 +377,18 @@ describe("color (#6502)", () => {
       const want = name === "claude-code";
       expect(spec.prompt.color === true, `${name} prompt`).toBe(want);
       expect(spec.sessionStart.color === true, `${name} sessionStart`).toBe(want);
+    }
+  });
+});
+
+describe("sessionStartReachesModel (#7222)", () => {
+  it("is off where the model never gets SessionStart text before turn 1, or loses it on a reset", () => {
+    // grok-build defers it to a tool hook, kimi-code and antigravity-cli emit nothing, and Cursor
+    // resets the turn count on preCompact without a new sessionStart.
+    const off = ["grok-build", "kimi-code", "antigravity-cli", "cursor-cli"];
+    for (const name of HOOK_HARNESS_NAMES) {
+      const spec = HOOK_HARNESSES[name];
+      expect(spec.prompt.sessionStartReachesModel === true, name).toBe(!off.includes(name));
     }
   });
 });

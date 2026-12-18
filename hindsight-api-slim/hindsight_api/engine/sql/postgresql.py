@@ -7,7 +7,7 @@ and other non-portable patterns.
 
 from dataclasses import dataclass
 
-from ..._text_search import mental_models_text_document, text_search_index_name
+from ..._text_search import SINGLE_TEXT_TABLES, mental_models_text_document, text_search_index_name
 from .base import SQLDialect, bm25_score_gate
 
 
@@ -21,14 +21,17 @@ class PageBm25Arm:
     already prefixed with ``AND `` — empty when the backend ranks every row and
     needs no gate.
 
-    There is deliberately no raw-score field: each backend's operator returns its
-    own scale (``ts_rank_cd``, a negated distance, ``paradedb.score``), and the
-    caller ranks off ``order_by`` and normalizes the rank instead, so the score it
-    reports means the same thing on every backend.
+    ``score`` is the backend's raw keyword score, higher = better. Page search ranks
+    off ``order_by`` and normalizes the rank, so its ``score`` means the same thing
+    on every backend; the raw value only backs the opt-in ``min_scores.keyword``
+    floor and the per-hit ``keyword`` diagnostic (#6253), the way recall reports
+    its own. Each backend has its own scale (``ts_rank_cd``, a negated distance,
+    ``paradedb.score``), so a floor tuned on one does not carry to another.
     """
 
     order_by: str
     match_filter: str
+    score: str
 
 
 def pg_search_should(fn: str, fields: tuple[str, ...], text_param: str, tokenizer: str, max_query_terms: int) -> str:
@@ -63,6 +66,85 @@ def pg_search_should(fn: str, fields: tuple[str, ...], text_param: str, tokenize
     return "ARRAY[" + ", ".join(f"{fn}.match('{f}', {text_param})" for f in fields) + "]"
 
 
+# How many distinct query terms are counted against the index, first occurrence first (~2 ms each).
+_PGROONGA_MAX_CANDIDATES = 64
+
+# Identifiers kept whole as a phrase, so `ABC-123`, `file.py`, `v1.2.3`, `#42` match that exact token
+# run: the index's TokenBigram splits them (abc, -, 123), and OR-ing the pieces matched every row
+# holding any of them.
+_PGROONGA_IDENTIFIER_RE = r"[[:alnum:]_]+([-./:#@][[:alnum:]_]+)+|[#!][[:digit:]]+"
+
+# Groonga phrase quoting: wrap in double quotes, escape backslash and double quote. Every term goes
+# through it, so no query-syntax operator in user text reaches the Groonga parser.
+_PGROONGA_QUOTE = r"""'"' || replace(replace({v}, '\', '\\'), '"', '\"') || '"'"""
+
+
+def pgroonga_query_expr(text_param: str, index: str, max_query_terms: int, max_query_matches: int) -> str:
+    """The ``&@~`` query for a pgroonga keyword arm: the query's rarest terms, OR-joined (#7440).
+
+    The pgroonga index spans every bank and the bank filter runs after it, so a query costs about
+    the rows its terms match table-wide: one word in most rows ("agent", "the") cost 25 s on a
+    460k-row table, and OR-ing every token of a long prompt 30-60 s.
+
+    Candidates are the query's identifiers (as phrases) and its distinct tokens under the index's
+    own tokenizer (TokenBigram + NormalizerNFKC150, so CJK gets the same bigrams the index stores),
+    punctuation dropped. Each is counted against the index's lexicon (``limit 0`` select), terms
+    matching nothing are dropped, and the rest are kept rarest first while their summed matches stay
+    within ``max_query_matches`` (0: no budget) and their number within ``max_query_terms`` (0: no
+    cap). The rarest term is always kept, so a query of common words still searches — and is not
+    bounded: a query whose rarest word is in most rows still costs about those rows.
+
+    NULL when no term matches anything; ``&@~ NULL`` matches no row, on a bitmap and on a plain
+    pgroonga index scan alike (checked on pgroonga 4.0.8), so the arm is simply empty.
+
+    A scalar subquery, so a statement computes it once (an InitPlan). Page, passage and session-turn
+    search inline it in their one arm; recall, which has an arm per fact type, runs it once and binds
+    the result (``PostgreSQLDialect.build_bm25_arm``). ``index`` is a trusted index name
+    (``text_search_index_name``, optionally schema-qualified); the two limits are ints.
+    """
+    p = text_param
+    table = f"pgroonga_table_name('{index}')"
+    count = (
+        f"(pgroonga_command('select', ARRAY['table', {table},"
+        f" 'match_columns', replace({table}, 'Sources', 'Lexicon') || '_0.index',"
+        f" 'query', q, 'limit', '0', 'output_columns', '_id'])::jsonb #>> '{{1,0,0,0}}')::bigint"
+    )
+    limits = [f"matches <= {int(max_query_matches)}"] if max_query_matches > 0 else []
+    if max_query_terms > 0:
+        limits.append(f"rn <= {int(max_query_terms)}")
+    keep = "rn = 1 OR (" + " AND ".join(limits) + ")" if limits else "true"
+    identifier = _PGROONGA_QUOTE.format(v="lower(m[1])")
+    token = _PGROONGA_QUOTE.format(v="e->>'value'")
+    return (
+        f"(SELECT string_agg(q, ' OR ' ORDER BY rn) FROM ("
+        f"SELECT q, row_number() OVER w AS rn, sum(df) OVER w AS matches FROM ("
+        f"SELECT q, ord, {count} AS df FROM ("
+        f"SELECT q, min(ord) AS ord FROM ("
+        f"SELECT {identifier} AS q, 0::bigint AS ord"
+        f" FROM regexp_matches({p}, '({_PGROONGA_IDENTIFIER_RE})', 'g') AS m"
+        f" UNION ALL SELECT {token}, o"
+        # The rest of the query, identifiers taken out: their pieces (abc, 123) matched far more
+        # rows than the identifier does, and searching them brought back what the phrase avoids.
+        f" FROM unnest(pgroonga_tokenize(regexp_replace({p}, '{_PGROONGA_IDENTIFIER_RE}', ' ', 'g'),"
+        f" 'tokenizer', 'TokenBigram', 'normalizer', 'NormalizerNFKC150'))"
+        f" WITH ORDINALITY AS u(e, o)"
+        f" WHERE e->>'value' !~ '^[[:space:][:punct:]]*$'"
+        f") c GROUP BY q ORDER BY min(ord) LIMIT {_PGROONGA_MAX_CANDIDATES}"
+        f") c) d WHERE df > 0 WINDOW w AS (ORDER BY df, ord, q)"
+        f") s WHERE {keep})"
+    )
+
+
+def memory_units_text_search_index(table: str) -> str:
+    """``memory_units``' text-search index, in the schema of ``table`` (``fq_table("memory_units")``).
+
+    An unqualified name resolves through search_path, which does not hold a tenant's schema.
+    """
+    schema, _, _ = table.rpartition(".")
+    name = text_search_index_name("memory_units")
+    return f"{schema}.{name}" if schema else name
+
+
 def page_bm25_arm(
     text_search_extension: str,
     *,
@@ -74,6 +156,7 @@ def page_bm25_arm(
     backend_type: str = "postgresql",
     table: str = "mental_models",
     index_name: str | None = None,
+    pgroonga_max_query_matches: int,
 ) -> PageBm25Arm:
     """BM25 clauses for ``search_pages`` on a given text-search backend.
 
@@ -102,15 +185,19 @@ def page_bm25_arm(
     generated ``search_vector`` (``kb_passages_search_key``). Their native search is the store's own
     (IDF-weighted ``simple`` words) and never comes here.
 
-    ``index_name`` overrides the index vchord and pg_textsearch name in ``to_bm25query``: the store
-    passes it schema-qualified, as an unqualified name resolves only through ``search_path``, which
-    does not hold a tenant's schema.
+    ``table="session_turns"`` targets a session's turns (engine/sessions/turns.py), laid out like the
+    passages (``SINGLE_TEXT_TABLES``). Unlike the passages, their native search comes here too:
+    ``simple`` words, ranked by ``ts_rank_cd``; on Oracle, ``CONTAINS`` over ``text``.
+
+    ``index_name`` overrides the index vchord and pg_textsearch name in ``to_bm25query`` and pgroonga
+    counts terms against: callers pass it schema-qualified, as an unqualified name resolves only
+    through ``search_path``, which does not hold a tenant's schema.
     """
     a = table_alias
     p = text_param
-    kb = table == "kb_passages"
+    single = table in SINGLE_TEXT_TABLES
     index = index_name or text_search_index_name(table)
-    if kb and (backend_type == "oracle" or text_search_extension == "native"):
+    if table == "kb_passages" and (backend_type == "oracle" or text_search_extension == "native"):
         raise ValueError("kb_passages has no Oracle or native BM25 arm here: the store searches native itself")
 
     if backend_type == "oracle":
@@ -120,10 +207,11 @@ def page_bm25_arm(
         # OR-joined, escaped terms from OracleDialect.prepare_bm25_text. The PG
         # text-search extensions do not exist here, so this wins over them.
         return PageBm25Arm(
+            score="SCORE(1)",
             order_by="SCORE(1) DESC",
             # ACCUM instead of the OR the dialect joins terms with: pages matching more
             # query terms rank higher, which OR (max of term scores) does not do.
-            match_filter=f"AND CONTAINS({a}.content, REPLACE({p}, ' OR ', ' ACCUM '), 1) > 0",
+            match_filter=f"AND CONTAINS({a}.{'text' if single else 'content'}, REPLACE({p}, ' OR ', ' ACCUM '), 1) > 0",
         )
 
     if text_search_extension == "vchord":
@@ -137,6 +225,7 @@ def page_bm25_arm(
         # tokenize() is STABLE, so inline it would run again for every row (#5408).
         expr = f"-({a}.search_vector <&> (SELECT to_bm25query('{index}', tokenize({p}, 'llmlingua2'))))"
         return PageBm25Arm(
+            score=expr,
             order_by=f"{expr} DESC",
             # Gate on a positive score: the operator ranks every row, so a bare
             # LIMIT would pad the arm with zero-score non-matches.
@@ -146,12 +235,17 @@ def page_bm25_arm(
     if text_search_extension == "pg_search":
         # ParadeDB pg_search: BM25 index over (id, name, content), key_field='id'.
         # Fan the query across both indexed text fields with paradedb.boolean.
-        key = f"{a}.search_vector" if kb else f"{a}.id"
+        key = f"{a}.search_vector" if single else f"{a}.id"
         score = f"{pg_search_function_schema}.score({key})"
         should = pg_search_should(
-            pg_search_function_schema, ("text",) if kb else ("name", "content"), p, pg_search_tokenizer, max_query_terms
+            pg_search_function_schema,
+            ("text",) if single else ("name", "content"),
+            p,
+            pg_search_tokenizer,
+            max_query_terms,
         )
         return PageBm25Arm(
+            score=score,
             order_by=f"{score} DESC",
             match_filter=f"AND {key} @@@ {pg_search_function_schema}.boolean(should => {should})",
         )
@@ -160,13 +254,14 @@ def page_bm25_arm(
         # Timescale pg_textsearch: BM25 index over the `content` column. `<@>` is a
         # distance (lower = closer), so negate it for a higher-is-better score and
         # order by the raw ASC distance so the index drives the ordering.
-        distance = f"{a}.{'text' if kb else 'content'} <@> to_bm25query({p}, '{index}')"
+        distance = f"{a}.{'text' if single else 'content'} <@> to_bm25query({p}, '{index}')"
         return PageBm25Arm(
+            score=f"-({distance})",
             order_by=f"{distance} ASC",
             # The passages' keyword arm keeps matches only: `<@>` ranks every row (a non-match scores 0),
             # so the arm's LIMIT filled with passages holding none of the words, and each counted as a
             # keyword hit in the fused score.
-            match_filter=f"AND {distance} < 0" if kb else "",
+            match_filter=f"AND {distance} < 0" if single else "",
         )
 
     if text_search_extension == "pgroonga":
@@ -176,19 +271,15 @@ def page_bm25_arm(
         # pgroonga_score() only returns a real score off a pgroonga index scan and
         # silently reads 0 for every row otherwise, so the id tiebreak keeps the
         # arm's ordering deterministic if the planner ever picks another plan.
-        # Tokenize with pgroonga_tokenize (TokenBigram + NormalizerNFKC150) and join
-        # with disjunctive OR. Joining with OR aligns candidate recall with native
-        # tsvector's '|' recall strategy; precision is restored downstream via BM25
-        # ranking, RRF fusion, and Cross-Encoder reranking.
+        # The query is the rarest of its terms, OR-joined (pgroonga_query_expr, #7440).
         score = f"pgroonga_score({a}.tableoid, {a}.ctid)"
-        document = f"{a}.text" if kb else mental_models_text_document(a)
-        query_expr = (
-            f"(SELECT string_agg(pgroonga_query_escape(elem->>'value'), ' OR ') "
-            f"FROM unnest(pgroonga_tokenize({p}, 'tokenizer', 'TokenBigram', 'normalizer', 'NormalizerNFKC150')) AS elem)"
-        )
+        document = f"{a}.text" if single else mental_models_text_document(a)
+        tiebreak = {"kb_passages": f"{a}.document_id, {a}.idx", "session_turns": f"{a}.session_id, {a}.seq"}
         return PageBm25Arm(
-            order_by=f"{score} DESC, " + (f"{a}.document_id, {a}.idx" if kb else f"{a}.id"),
-            match_filter=f"AND {document} &@~ {query_expr}",
+            score=score,
+            order_by=f"{score} DESC, " + tiebreak.get(table, f"{a}.id"),
+            match_filter=f"AND {document} &@~ "
+            + pgroonga_query_expr(p, index, max_query_terms, pgroonga_max_query_matches),
         )
 
     # native: generated tsvector over name + content.
@@ -203,8 +294,16 @@ def page_bm25_arm(
     # generation with memory recall (build_bm25_arm); ranking is then ts_rank_cd,
     # fused with the vector arm when the search has an embedding to fuse with
     # (search_pages runs no reranker either way).
+    if single:  # session_turns: 'simple' words, as their search_vector is written (turns.py)
+        score = f"ts_rank_cd({a}.search_vector, to_tsquery('simple', {p}))"
+        return PageBm25Arm(
+            score=score,
+            order_by=f"{score} DESC",
+            match_filter=f"AND {a}.search_vector @@ to_tsquery('simple', {p})",
+        )
     score = f"ts_rank_cd({a}.search_vector, to_tsquery('english', {p}))"
     return PageBm25Arm(
+        score=score,
         order_by=f"{score} DESC",
         match_filter=f"AND {a}.search_vector @@ to_tsquery('english', {p})",
     )
@@ -352,8 +451,15 @@ class PostgreSQLDialect(SQLDialect):
         groups_clause: str = "",
         extra_where: str = "",
     ) -> str:
+        # The similarity floor is applied to the nearest ``fetch_limit`` rows, not inside the
+        # scan (#7005). Inside, an ANN scan whose query has fewer than ``fetch_limit`` rows above
+        # the floor never meets its LIMIT and walks the whole (bank, fact_type) index — vchord,
+        # pgvectorscale and scann have no cap for that walk. Outside, the result is the same:
+        # when at least ``fetch_limit`` rows clear the floor the nearest ``fetch_limit`` are
+        # exactly those, and when fewer do they all sit inside the nearest ``fetch_limit``.
         return (
-            f"(SELECT {cols},"
+            f"(SELECT * FROM ("
+            f"SELECT {cols},"
             f"        1 - (embedding <=> {embedding_param}::vector) AS similarity,"
             f"        NULL::float AS bm25_score,"
             f"        'semantic' AS source"
@@ -361,12 +467,13 @@ class PostgreSQLDialect(SQLDialect):
             f" WHERE bank_id = {bank_id_param}"
             f"   AND fact_type = '{fact_type}'"
             f"   AND embedding IS NOT NULL"
-            f"   AND (1 - (embedding <=> {embedding_param}::vector)) >= {min_similarity}"
             f"   {tags_clause}"
             f"   {groups_clause}"
             f"   {extra_where}"
             f" ORDER BY embedding <=> {embedding_param}::vector"
-            f" LIMIT {fetch_limit})"
+            f" LIMIT {fetch_limit}) AS semantic_{fact_type}"
+            f" WHERE similarity >= {min_similarity}"
+            f" ORDER BY similarity DESC)"
         )
 
     def build_bm25_arm(
@@ -395,13 +502,17 @@ class PostgreSQLDialect(SQLDialect):
         # outer wrapper below instead.
         floor_in_where = False
 
+        index = memory_units_text_search_index(table)
+
         if text_search_extension == "vchord":
             # <&> returns the NEGATIVE BM25 score (lower = more relevant), negate
             # for a positive score where higher = more relevant.
             # The scalar subquery makes the query an InitPlan, built once per
             # statement: tokenize() is STABLE, so inline it would be re-run for
             # every row, three times (target list, WHERE, ORDER BY) — #5408.
-            bm25_score_expr = f"-(search_vector <&> (SELECT to_bm25query('idx_memory_units_text_search', tokenize({text_param}, 'llmlingua2'))))"
+            bm25_score_expr = (
+                f"-(search_vector <&> (SELECT to_bm25query('{index}', tokenize({text_param}, 'llmlingua2'))))"
+            )
             bm25_order_by = f"{bm25_score_expr} DESC"
             # Unlike native tsvector (which has a boolean `@@` match gate), the
             # VectorChord operator ranks *every* document, so a bare ORDER BY ...
@@ -413,34 +524,28 @@ class PostgreSQLDialect(SQLDialect):
             bm25_where_filter = f"AND {bm25_score_expr} {bm25_score_gate(bm25_min_score)}"
             floor_in_where = True
         elif text_search_extension == "pg_textsearch":
-            bm25_score_expr = f"-(text <@> to_bm25query({text_param}, 'idx_memory_units_text_search'))"
-            bm25_order_by = f"text <@> to_bm25query({text_param}, 'idx_memory_units_text_search') ASC"
+            bm25_score_expr = f"-(text <@> to_bm25query({text_param}, '{index}'))"
+            bm25_order_by = f"text <@> to_bm25query({text_param}, '{index}') ASC"
             bm25_where_filter = ""
         elif text_search_extension == "pgroonga":
-            # &@~ accepts pgroonga's query syntax. Tokenize the raw query with
-            # pgroonga_tokenize using TokenBigram + NormalizerNFKC150 (the same
-            # configuration as the index DDL) and aggregate tokens with disjunctive OR.
-            # Joining with OR aligns PGroonga with native tsvector's '|' candidate
-            # generation strategy (broadening recall across all scripts); precision
-            # is restored downstream via BM25 score ranking, multi-arm RRF fusion,
-            # and Cross-Encoder reranking.
+            # &@~ accepts pgroonga's query syntax. ``text_param`` holds the query
+            # already built by pgroonga_query_expr (the rarest of the query's terms,
+            # OR-joined): recall runs it once rather than once per fact-type arm.
             bm25_score_expr = "pgroonga_score(tableoid, ctid)"
             bm25_order_by = f"{bm25_score_expr} DESC"
-            query_expr = (
-                f"(SELECT string_agg(pgroonga_query_escape(elem->>'value'), ' OR ') "
-                f"FROM unnest(pgroonga_tokenize({text_param}, 'tokenizer', 'TokenBigram', 'normalizer', 'NormalizerNFKC150')) AS elem)"
-            )
             bm25_where_filter = (
                 f"AND (COALESCE(text, '') || ' ' || COALESCE(context, '') || ' ' || COALESCE(text_signals, '')) "
-                f"&@~ {query_expr}"
+                f"&@~ {text_param}"
             )
         elif text_search_extension == "pg_search":
-            # ParadeDB pg_search: BM25 index over (id, text, context, text_signals)
-            # with key_field='id'. The @@@ operator on the key_field requires a
-            # field-qualified query (`text:foo`); to keep the bind-parameter form,
-            # we fan the query out with paradedb.boolean over `text` and
-            # `text_signals` (`context` is left out: it multiplies the postings
-            # scanned for little recall signal — #4313).
+            # ParadeDB pg_search: BM25 index over (id, text, text_signals) plus the
+            # bank_id / fact_type filter columns (PG_SEARCH_FILTER_FIELDS), with
+            # key_field='id'; an index from before #7479 also holds `context`.
+            # The @@@ operator on the key_field requires a field-qualified query
+            # (`text:foo`); to keep the bind-parameter form, we fan the query out
+            # with paradedb.boolean over `text` and `text_signals` (`context` is
+            # left out: it multiplies the postings scanned for little recall
+            # signal — #4313).
             bm25_score_expr = f"{pg_search_function_schema}.score(id)"
             bm25_order_by = f"{pg_search_function_schema}.score(id) DESC"
             should = pg_search_should(

@@ -1,9 +1,13 @@
 """Pure config normalizers — no Hermes, no network."""
 
+import tomllib
 import types
+from pathlib import Path
 
 from hindsight_hermes.settings import (
+    _MIN_CLIENT_VERSION,
     _clears_min_scores,
+    _filter_by_min_scores,
     _normalize_min_scores,
     _normalize_observation_scopes,
     _normalize_string_list,
@@ -78,6 +82,25 @@ def test_clears_min_scores_rejects_a_result_that_does_not_report_the_floored_sta
     assert _clears_min_scores(_result(semantic=None, reranker=0.5), {"reranker": 0.1})
 
 
+def test_min_scores_drop_the_reranker_floor_when_the_server_fell_back_to_rrf():
+    # No result carries a reranker score: the server ranked by RRF and ignored the floor (#7384).
+    on_topic, weak = _result(semantic=0.8, reranker=None), _result(semantic=0.3, reranker=None)
+    assert _filter_by_min_scores([on_topic, weak], {"reranker": 0.25}) == [on_topic, weak]
+    assert _filter_by_min_scores([on_topic, weak], {"reranker": 0.25, "semantic": 0.5}) == [on_topic]
+
+
+def test_min_scores_keep_the_reranker_floor_when_any_result_was_reranked():
+    strong, low, unscored = _result(reranker=0.4), _result(reranker=0.1), _result(reranker=None)
+    assert _filter_by_min_scores([strong, low, unscored], {"reranker": 0.25}) == [strong]
+
+
 def test_clears_min_scores_keeps_a_result_with_no_scores_at_all():
     assert _clears_min_scores(types.SimpleNamespace(scores=None), {"semantic": 0.9})
     assert _clears_min_scores(types.SimpleNamespace(), {"semantic": 0.9})
+
+
+def test_min_client_version_is_the_declared_floor():
+    """The warning floor and the floors Hermes installs from (pyproject.toml) drifted before."""
+    deps = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())["project"]["dependencies"]
+    floors = {d.split(">=")[0]: d.split(">=")[1].split(",")[0] for d in deps}
+    assert floors["hindsight-client"] == floors["hindsight-embed"] == _MIN_CLIENT_VERSION

@@ -14,8 +14,8 @@ from hindsight_api.engine.consolidation.consolidator import _build_observations_
 from hindsight_api.engine.consolidation.prompts import build_consolidation_input
 from hindsight_api.engine.observation_tree import TreeObservation, build_observation_tree, iter_files
 from hindsight_api.engine.reflect import prompts as reflect_prompts
-from hindsight_api.engine.reflect.agent import _short_date
 from hindsight_api.engine.reflect.presentation import ToolResultPresenter, compact_timestamp
+from hindsight_api.engine.reflect.prompts import _short_date
 from hindsight_api.engine.response_models import MemoryFact
 from hindsight_api.engine.stored_dates import bank_timezone
 
@@ -35,7 +35,7 @@ def test_consolidation_shows_times_in_the_bank_zone():
     assert _prompt_time(MORNING) == "2026-11-07T23:10Z"
     # Observations and their sources use the same zone as the facts: one format per prompt (#5938).
     obs = MemoryFact(id="o", text="t", fact_type="observation", mentioned_at=MORNING.isoformat())
-    [shown] = _build_observations_for_llm([obs], {}, None, SHANGHAI)
+    [shown] = _build_observations_for_llm([obs], {}, SHANGHAI)
     assert shown["mentioned_at"] == "2026-11-08T07:10+08:00"
 
 

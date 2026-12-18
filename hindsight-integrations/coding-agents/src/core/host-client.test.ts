@@ -46,6 +46,27 @@ describe("resolveHostMemory", () => {
     expect(client.maxParallelRetains).toBe(3);
   });
 
+  // #7286: an SSO-only Cloudflare Access app hands out a token that expires mid-session; the
+  // configured command's output must reach every request the host sends.
+  it("sends the headers apiHeadersCommand prints", async () => {
+    writeConfig({
+      apiUrl: "http://server",
+      apiHeaders: { "x-static": "s" },
+      apiHeadersCommand: { "cf-access-token": "echo jwt-from-command" },
+    });
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      Response.json({})
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const { resolveHostMemory } = await loadFactory();
+
+    await resolveHostMemory("dsh", root).client.req("GET", "http://server/thing");
+    const sent = new Headers(fetchMock.mock.calls[0][1]?.headers);
+    expect(sent.get("cf-access-token")).toBe("jwt-from-command");
+    expect(sent.get("x-static")).toBe("s");
+    vi.unstubAllGlobals();
+  });
+
   // #4490: the host client named no project, so an initiative captured in a repo-owned bank was
   // scoped to the bank id; a shared bank must still name none (it gets the shared-bank clause).
   it("names the repo as the page subject only when the bank is that repo's", async () => {
@@ -194,6 +215,7 @@ describe("long-lived hosts build their client through the shared factory", () =>
     "core/hook.ts": "one-shot hook process — re-reads config on every invocation",
     "core/retain-hook.ts": "one-shot hook process, same",
     "core/session-start.ts": "one-shot hook process, same",
+    "core/live-entry.ts": "one-shot hook process, same",
     "status.ts": "one-shot CLI resolving config from --config/--harness, not from a workspace",
     "deepen.ts": "one-shot CLI, same",
   };

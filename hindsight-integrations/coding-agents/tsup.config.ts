@@ -13,6 +13,8 @@ export default defineConfig({
     status: "src/status.ts",
     "claude-hook": "src/claude-hook.ts",
     "claude-stop-hook": "src/claude-stop-hook.ts",
+    "claude-live-hook": "src/claude-live-hook.ts",
+    "codex-live-hook": "src/codex-live-hook.ts",
     "claude-sessionstart-hook": "src/claude-sessionstart-hook.ts",
     "cursor-hook": "src/cursor-hook.ts",
     "cursor-sessionstart-hook": "src/cursor-sessionstart-hook.ts",
@@ -29,6 +31,11 @@ export default defineConfig({
     // `extensions` array, so it must be self-contained like the hook bins. Prime Agent 0.10 has no
     // extension host: its runtime (src/prime-agent.ts) runs inside mcp-server.js.
     pi: "src/pi.ts",
+    // oh-my-openagent 5.x (`omo`, on the pi fork senpi) loads its own copy the same way — see src/omo.ts.
+    omo: "src/omo.ts",
+    // Amp runs a plugin file in ~/.config/amp/plugins/ with Bun; the installer's file re-exports
+    // this bundle by absolute path, so it must be self-contained like pi's — see src/amp.ts.
+    amp: "src/amp.ts",
     "kimi-hook": "src/kimi-hook.ts",
     "kimi-sessionstart-hook": "src/kimi-sessionstart-hook.ts",
     "kimi-stop-hook": "src/kimi-stop-hook.ts",

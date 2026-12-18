@@ -2,9 +2,15 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadConfig, applyBankConfig, readEnvConfig, resolveConfig } from "./config";
+import {
+  loadConfig,
+  applyBankConfig,
+  readEnvConfig,
+  resolveConfig,
+  usesSessionsApi,
+} from "./config";
 import { log } from "./log";
-import { toolTurn } from "./transcript-util";
+import { sendable, toolTurn } from "./transcript-util";
 
 let root: string;
 let globalCfg: string;
@@ -88,6 +94,14 @@ describe("apiHeaders (#6651)", () => {
     const raw = { apiHeaders: { "CF-Access-Client-Id": "id", n: 1, o: {} } };
     expect(resolveConfig(raw as never).apiHeaders).toEqual({ "CF-Access-Client-Id": "id" });
     expect(resolveConfig({ apiHeaders: ["x"] } as never).apiHeaders).toEqual({});
+  });
+
+  it("apiHeadersCommand (#7286) defaults to none and keeps only string commands", () => {
+    expect(resolveConfig({}).apiHeadersCommand).toEqual({});
+    const raw = { apiHeadersCommand: { "cf-access-token": "cloudflared access token", n: 1 } };
+    expect(resolveConfig(raw as never).apiHeadersCommand).toEqual({
+      "cf-access-token": "cloudflared access token",
+    });
   });
 });
 
@@ -326,6 +340,16 @@ describe("defaultBankConfig (#4725)", () => {
 });
 
 describe("banks.<bankId> overrides (per-repo opt-in/out, applied AFTER bank resolution)", () => {
+  it("an override's autoInject thoughts falls back to reflect where the live session does not run", () => {
+    const banks = { b1: { autoInject: "thoughts" as const } };
+    expect(
+      applyBankConfig(resolveConfig({ harness: "cursor-cli", banks }), "b1").cfg.autoInject
+    ).toBe("reflect");
+    expect(
+      applyBankConfig(resolveConfig({ harness: "claude-code", banks }), "b1").cfg.autoInject
+    ).toBe("thoughts");
+  });
+
   it("overrides behavioral fields for the matching bank only; others untouched", () => {
     const cfg = resolveConfig({
       apiToken: "test-key",
@@ -401,6 +425,13 @@ describe("environment fallback", () => {
     process.env = { ...ENV };
   });
 
+  it("allows opting out of hook notices for one harness or via the environment", () => {
+    writeJson(globalCfg, { harnesses: { codex: { showHookNotices: false } } });
+    expect(loadConfig({ path: globalCfg, harness: "codex" }).showHookNotices).toBe(false);
+    expect(loadConfig({ path: globalCfg, harness: "claude-code" }).showHookNotices).toBe(true);
+    expect(readEnvConfig({ HINDSIGHT_SHOW_HOOK_NOTICES: "false" }).showHookNotices).toBe(false);
+  });
+
   it("supplies apiUrl and apiToken when the file omits them", () => {
     writeJson(globalCfg, { bankId: "b" }); // no apiUrl/apiToken
     process.env.HINDSIGHT_API_URL = "http://localhost:8888";
@@ -443,6 +474,23 @@ describe("environment fallback", () => {
     expect(applyBankConfig(cfg, "b").cfg.keepToolInputs).toEqual({ reply: "text" });
     loadConfig({ path: globalCfg, harness: "codex" }); // a harness with no rules turns them off
     expect(toolTurn("reply", { text: "hi" }).role).toBe("action");
+  });
+
+  it("retainActions: on by default; loading the file sets it per harness, never per bank (#7588)", () => {
+    const turns = [
+      { role: "user", content: "hi" },
+      { role: "action", content: "Bash ls" },
+    ];
+    writeJson(globalCfg, {
+      harnesses: { codex: { retainActions: false } },
+      banks: { b: { retainActions: true } },
+    });
+    const cfg = loadConfig({ path: globalCfg, harness: "codex" });
+    expect(sendable(turns)).toEqual([turns[0]]);
+    expect(applyBankConfig(cfg, "b").cfg.retainActions).toBe(false);
+    expect(loadConfig({ path: globalCfg, harness: "claude-code" }).retainActions).toBe(true);
+    expect(sendable(turns)).toEqual(turns);
+    expect(readEnvConfig({ HINDSIGHT_RETAIN_ACTIONS: "false" }).retainActions).toBe(false);
   });
 
   it("keepToolInputs: none by default; each bad rule is dropped on its own", () => {
@@ -733,5 +781,168 @@ describe("pageScope (#6526)", () => {
       toolGuideMoments: "• y",
     });
     expect(applyBankConfig(cfg, "other").cfg.pageScope).toBeUndefined();
+  });
+});
+
+describe("sessionsApi", () => {
+  it("is on by default where the plugin can stream a session, and off by HINDSIGHT_SESSIONS_API=false", () => {
+    expect(usesSessionsApi(resolveConfig({}), "claude-code")).toBe(true);
+    expect(usesSessionsApi(resolveConfig({}), "codex")).toBe(true);
+    expect(readEnvConfig({ HINDSIGHT_SESSIONS_API: "false" }).sessionsApi).toBe(false);
+    expect(usesSessionsApi(resolveConfig({ sessionsApi: false }), "claude-code")).toBe(false);
+  });
+
+  it("is not used where nothing streams one, or nothing would be saved", () => {
+    expect(usesSessionsApi(resolveConfig({}), "cursor-cli")).toBe(false);
+    expect(usesSessionsApi(resolveConfig({ retainSessions: false }), "claude-code")).toBe(false);
+  });
+
+  it("is always used by the live session, whatever sessionsApi says", () => {
+    const cfg = resolveConfig({ autoInject: "thoughts", sessionsApi: false, harness: "codex" });
+    expect(usesSessionsApi(cfg, "codex")).toBe(true);
+  });
+});
+
+describe("autoInject thoughts", () => {
+  it("is kept on Claude Code and Codex and falls back to reflect elsewhere", () => {
+    expect(resolveConfig({ autoInject: "thoughts", harness: "claude-code" }).autoInject).toBe(
+      "thoughts"
+    );
+    expect(resolveConfig({ autoInject: "thoughts", harness: "codex" }).autoInject).toBe("thoughts");
+    expect(resolveConfig({ autoInject: "thoughts", harness: "cursor-cli" }).autoInject).toBe(
+      "reflect"
+    );
+  });
+
+  it("is opt-in: reflect stays the default everywhere", () => {
+    expect(resolveConfig({ harness: "claude-code" }).autoInject).toBe("reflect");
+    expect(resolveConfig({ harness: "codex" }).autoInject).toBe("reflect");
+    expect(resolveConfig({ harness: "cursor-cli" }).autoInject).toBe("reflect");
+    expect(resolveConfig({ harness: "claude-code", autoReflect: true }).autoInject).toBe("reflect");
+    expect(resolveConfig({ harness: "claude-code", autoInject: "reflect" }).autoInject).toBe(
+      "reflect"
+    );
+  });
+});
+
+describe("pageSearchMinScores", () => {
+  it("defaults to a semantic floor; {} turns it off (#5721)", () => {
+    expect(resolveConfig({}).pageSearchMinScores).toEqual({ semantic: 0.55 });
+    expect(resolveConfig({ pageSearchMinScores: {} }).pageSearchMinScores).toBeUndefined();
+    const warn = vi.spyOn(log, "warn").mockImplementation(() => {});
+    expect(resolveConfig({ pageSearchMinScores: null as any }).pageSearchMinScores).toEqual({
+      semantic: 0.55,
+    });
+    expect(resolveConfig({ pageSearchMinScores: "0.5" as any }).pageSearchMinScores).toEqual({
+      semantic: 0.55,
+    });
+    warn.mockRestore();
+  });
+
+  it("drops a semantic floor outside 0-1: above 1 would empty every search", () => {
+    const warn = vi.spyOn(log, "warn").mockImplementation(() => {});
+    // Nothing valid left: the default, not "no floor" — a typo must not bring back #5721.
+    expect(resolveConfig({ pageSearchMinScores: { semantic: 55 } }).pageSearchMinScores).toEqual({
+      semantic: 0.55,
+    });
+    expect(
+      resolveConfig({ pageSearchMinScores: { semantic: -1, keyword: 2 } }).pageSearchMinScores
+    ).toEqual({ keyword: 2 });
+    expect(warn.mock.calls.map((c) => c[1])).toEqual([
+      expect.stringContaining("it is a similarity, 0-1"),
+      expect.stringContaining("using the default"),
+      expect.stringContaining("it is a similarity, 0-1"),
+    ]);
+    warn.mockRestore();
+  });
+
+  it("keeps only numeric semantic/keyword floors, warning on the rest", () => {
+    const warn = vi.spyOn(log, "warn").mockImplementation(() => {});
+    expect(
+      resolveConfig({ pageSearchMinScores: { semantic: 0.4, reranker: 0.3, keyword: "x" } as any })
+        .pageSearchMinScores
+    ).toEqual({ semantic: 0.4 });
+    // Page search 400s on `final`, so it is dropped; with nothing valid left, the default applies.
+    expect(
+      resolveConfig({ pageSearchMinScores: { final: 0.9 } as any }).pageSearchMinScores
+    ).toEqual({ semantic: 0.55 });
+    expect(warn.mock.calls.map((c) => c[1])).toEqual([
+      expect.stringContaining("pageSearchMinScores.reranker"),
+      expect.stringContaining("pageSearchMinScores.keyword"),
+      expect.stringContaining("pageSearchMinScores.final"),
+      expect.stringContaining("using the default"),
+    ]);
+    warn.mockRestore();
+  });
+});
+
+describe("injectQueryStrip (#7063)", () => {
+  it("defaults to none and drops invalid entries", () => {
+    expect(resolveConfig({}).injectQueryStrip).toEqual([]);
+    expect(
+      resolveConfig({ injectQueryStrip: ["^ok$", "(", 3, ""] as any }).injectQueryStrip
+    ).toEqual(["^ok$"]);
+    expect(resolveConfig({ injectQueryStrip: "^ok$" as any }).injectQueryStrip).toEqual([]);
+  });
+});
+
+// #7462: two servers, two secrets, both from the agent's environment.
+describe("apiTokenEnv", () => {
+  beforeEach(() => {
+    vi.stubEnv("HINDSIGHT_API_TOKEN", "process-wide");
+    vi.stubEnv("PERSONAL_TOKEN", "personal");
+    vi.stubEnv("WORK_TOKEN", "work");
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("reads the named variable, over HINDSIGHT_API_TOKEN", () => {
+    writeJson(globalCfg, { apiTokenEnv: "PERSONAL_TOKEN" });
+    expect(loadConfig({ path: globalCfg }).apiToken).toBe("personal");
+  });
+
+  it("loses to an explicit apiToken in the same section", () => {
+    writeJson(globalCfg, { apiToken: "explicit", apiTokenEnv: "PERSONAL_TOKEN" });
+    expect(loadConfig({ path: globalCfg }).apiToken).toBe("explicit");
+  });
+
+  it("follows layer precedence: a harness section's variable beats the top-level token", () => {
+    writeJson(globalCfg, {
+      apiToken: "top",
+      harnesses: { "claude-code": { apiTokenEnv: "WORK_TOKEN" } },
+    });
+    expect(loadConfig({ path: globalCfg, harness: "claude-code" }).apiToken).toBe("work");
+    expect(loadConfig({ path: globalCfg, harness: "codex" }).apiToken).toBe("top");
+  });
+
+  it("falls back to today's token when the variable is missing or blank, and says so once", () => {
+    vi.stubEnv("BLANK_TOKEN", "  ");
+    const warn = vi.spyOn(log, "warn").mockImplementation(() => {});
+    writeJson(globalCfg, { apiTokenEnv: "NOT_SET_ANYWHERE" });
+    expect(loadConfig({ path: globalCfg }).apiToken).toBe("process-wide");
+    expect(loadConfig({ path: globalCfg }).apiToken).toBe("process-wide");
+    writeJson(globalCfg, { apiTokenEnv: "BLANK_TOKEN" });
+    expect(loadConfig({ path: globalCfg }).disabled).toBe(false);
+    expect(loadConfig({ path: globalCfg }).apiToken).toBe("process-wide");
+    const said = warn.mock.calls.map((c) => c[1]);
+    expect(said.filter((m) => m.includes("NOT_SET_ANYWHERE"))).toHaveLength(1);
+    expect(said.filter((m) => m.includes("BLANK_TOKEN"))).toHaveLength(1);
+    warn.mockRestore();
+  });
+
+  it("works in paths and banks sections", () => {
+    const work = join(root, "work");
+    const cfg = resolveConfig({
+      apiTokenEnv: "PERSONAL_TOKEN",
+      paths: { [work]: { apiUrl: "https://work.example.com", apiTokenEnv: "WORK_TOKEN" } },
+      banks: { "bank-b": { apiTokenEnv: "WORK_TOKEN" }, "bank-c": { apiTokenEnv: "NOPE_UNSET" } },
+    });
+    expect(cfg.apiToken).toBe("personal");
+    expect(applyBankConfig(cfg, "bank-a", join(work, "repo")).cfg.apiToken).toBe("work");
+    expect(applyBankConfig(cfg, "bank-a", join(root, "home", "repo")).cfg.apiToken).toBe(
+      "personal"
+    );
+    expect(applyBankConfig(cfg, "bank-b").cfg.apiToken).toBe("work");
+    // A missing variable inside a section keeps the token the section inherited.
+    expect(applyBankConfig(cfg, "bank-c").cfg.apiToken).toBe("personal");
   });
 });

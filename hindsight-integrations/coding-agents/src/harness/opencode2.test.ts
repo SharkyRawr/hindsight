@@ -31,7 +31,12 @@ function fakeContext() {
   const synthetics: Record<string, unknown>[] = [];
   const pending: unknown[] = [];
   let waiting: (() => void) | undefined;
+  /** Where the host says each session lives; a session missing here makes `session.get` fail. */
+  const sessionDirs: Record<string, string> = {};
+  const getCalls: string[] = [];
   return {
+    sessionDirs,
+    getCalls,
     tools,
     skills,
     contextCalls,
@@ -52,7 +57,14 @@ function fakeContext() {
       return subscribeSignal;
     },
     ctx: {
+      location: { directory: "/proj" },
       session: {
+        get: async ({ sessionID }: { sessionID: string }) => {
+          getCalls.push(sessionID);
+          const directory = sessionDirs[sessionID];
+          if (!directory) throw new Error(`no session ${sessionID}`);
+          return { id: sessionID, location: { directory } };
+        },
         hook: async (name: string, cb: unknown) => {
           hooks[name] = cb;
           return { dispose: async () => {} };
@@ -114,6 +126,7 @@ function fakeCore(overrides: Partial<Record<string, unknown>> = {}) {
     getInjection: vi.fn(() => "<hindsight_memories>remember</hindsight_memories>"),
     onSessionIdle: vi.fn(async () => {}),
     onCompacted: vi.fn(),
+    flush: vi.fn(async () => {}),
     ...overrides,
   };
   return core as unknown as RuntimeCore & typeof core;
@@ -262,6 +275,7 @@ describe("opencode2 adapter", () => {
     const fake = fakeContext();
     const core = fakeCore();
     await wireOpencode2Runtime(core, fake.ctx);
+    fake.sessionDirs.ses_other_project = "/other";
     await fake.prompt()({ sessionID: "ses_mine", prompt: { text: "only this one is ours" } });
     await fake.emit(
       { type: "session.idle", data: { sessionID: "ses_mine" } },
@@ -281,10 +295,66 @@ describe("opencode2 adapter", () => {
 
   it("aborts the event subscription on teardown", async () => {
     const fake = fakeContext();
-    const cleanup = await wireOpencode2Runtime(fakeCore(), fake.ctx);
+    const core = fakeCore();
+    const cleanup = await wireOpencode2Runtime(core, fake.ctx);
     expect(fake.subscribeSignal?.aborted).toBe(false);
-    cleanup();
+    await cleanup();
     expect(fake.subscribeSignal?.aborted).toBe(true);
+    expect(core.flush).toHaveBeenCalledOnce();
+  });
+});
+
+/**
+ * #7671: a one-shot `opencode2 run` unloads the plugin right after its last idle event, while that
+ * event's write-back is still reading the transcript back. The teardown has to hold the exit until
+ * the retain lands, or the run loses its final exchange.
+ */
+describe("opencode2 teardown waits for the last write-back (#7671)", () => {
+  it("does not resolve until the idle event's retain has been sent and settled", async () => {
+    const { RuntimeCore } = await import("../core/runtime");
+    const { resolveConfig } = await import("../core/config");
+    let landed = false;
+    let releaseRetain: (() => void) | undefined;
+    const client = {
+      bank: "bank-1",
+      supportsAppendRetain: async () => true,
+      listDocumentIds: async () => new Set(["git:seeded"]),
+      listPages: async () => ({ items: [] }),
+      reflect: async () => "",
+      retain: vi.fn(
+        () =>
+          new Promise<void>((r) => {
+            releaseRetain = () => {
+              landed = true;
+              r();
+            };
+          })
+      ),
+    };
+    const core = new RuntimeCore(client as never, "bank-1", resolveConfig({}), "opencode2");
+    const fake = fakeContext();
+    // The host is still answering the transcript read when the run starts to exit.
+    let answer: ((m: unknown[]) => void) | undefined;
+    (fake.ctx as unknown as { session: { context: unknown } }).session.context = () =>
+      new Promise((r) => (answer = r));
+    const cleanup = await wireOpencode2Runtime(core, fake.ctx);
+    await fake.prompt()({ sessionID: "ses_1", prompt: { text: "hi" } });
+    await fake.emit({ type: "session.execution.succeeded", data: { sessionID: "ses_1" } });
+
+    let done = false;
+    const exiting = cleanup().then(() => (done = true));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(done).toBe(false); // still fetching: nothing sent yet, but the exit is held
+
+    answer?.([
+      { type: "user", text: "hi" },
+      { type: "assistant", content: [{ type: "text", text: "the final answer" }] },
+    ]);
+    await vi.waitFor(() => expect(client.retain).toHaveBeenCalledOnce());
+    expect(done).toBe(false); // sent, not yet acknowledged
+    releaseRetain?.();
+    await exiting;
+    expect(landed).toBe(true);
   });
 });
 
@@ -344,5 +414,71 @@ describe("opencode2 write-back across a compaction (#6314)", () => {
     expect(sent.map((s) => s.mode)).toEqual(["replace", "replace", "append"]);
     expect(sent[2].content).toContain("after compaction");
     expect(sent[2].content).toContain("still remembered");
+  });
+});
+
+/**
+ * #7463: the prompt hook is not the only way a session of this project shows up. A plugin the host
+ * loads again starts with no admitted sessions, and child sessions or turns started by a synthetic
+ * message never run the hook at all. The host is asked where such a session lives.
+ */
+describe("opencode2 admits this project's sessions the prompt hook never saw (#7463)", () => {
+  it("still writes back a session it admitted before the plugin was loaded again", async () => {
+    const first = fakeContext();
+    const unload = await wireOpencode2Runtime(fakeCore(), first.ctx);
+    await first.prompt()({ sessionID: "ses_1", prompt: { text: "a" } });
+    await unload();
+    // The host loads the plugin again; the session goes on without a new prompt.
+    const second = fakeContext();
+    second.sessionDirs.ses_1 = "/proj";
+    const core = fakeCore();
+    await wireOpencode2Runtime(core, second.ctx);
+    await second.emit(
+      { type: "session.execution.succeeded", data: { sessionID: "ses_1" } },
+      { type: "session.compaction.ended", data: { sessionID: "ses_1" } },
+      { type: "session.idle", data: { sessionID: "ses_1" } }
+    );
+    expect(core.onSessionIdle.mock.calls).toEqual([["ses_1"], ["ses_1"]]);
+    expect(core.onCompacted.mock.calls).toEqual([["ses_1"]]);
+    expect(second.getCalls).toEqual(["ses_1"]);
+  });
+
+  it("keeps another project's session out and asks the host about it only once", async () => {
+    const fake = fakeContext();
+    fake.sessionDirs.ses_other = "/other";
+    const core = fakeCore();
+    await wireOpencode2Runtime(core, fake.ctx);
+    await fake.emit({ type: "session.idle", data: { sessionID: "ses_other" } });
+    await fake.emit({ type: "session.idle", data: { sessionID: "ses_other" } });
+    expect(core.onSessionIdle).not.toHaveBeenCalled();
+    expect(fake.getCalls).toEqual(["ses_other"]);
+  });
+
+  it("does not ask the host about events it would not act on", async () => {
+    const fake = fakeContext();
+    await wireOpencode2Runtime(fakeCore(), fake.ctx);
+    await fake.emit({ type: "session.text.delta", data: { sessionID: "ses_1" } });
+    expect(fake.getCalls).toEqual([]);
+  });
+
+  it("fails closed when the host cannot describe a session, and asks again next time", async () => {
+    const fake = fakeContext();
+    const core = fakeCore();
+    await wireOpencode2Runtime(core, fake.ctx);
+    await fake.emit({ type: "session.idle", data: { sessionID: "ses_1" } });
+    expect(core.onSessionIdle).not.toHaveBeenCalled();
+    fake.sessionDirs.ses_1 = "/proj";
+    await fake.emit({ type: "session.idle", data: { sessionID: "ses_1" } });
+    expect(core.onSessionIdle.mock.calls).toEqual([["ses_1"]]);
+    expect(fake.getCalls).toEqual(["ses_1", "ses_1"]);
+  });
+
+  it("trusts only the prompt hook on a host without session.get", async () => {
+    const fake = fakeContext();
+    delete (fake.ctx as unknown as { session: { get?: unknown } }).session.get;
+    const core = fakeCore();
+    await wireOpencode2Runtime(core, fake.ctx);
+    await fake.emit({ type: "session.idle", data: { sessionID: "ses_1" } });
+    expect(core.onSessionIdle).not.toHaveBeenCalled();
   });
 });

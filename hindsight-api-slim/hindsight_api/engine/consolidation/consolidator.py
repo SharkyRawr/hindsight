@@ -338,7 +338,8 @@ async def _dedup_adjudicate(
         if not embs:
             return _DedupOutcome(best_id=None, merged_text="", should_merge=False)
         anchor_emb_str = str(embs[0])
-    tags_match = "all_strict" if tags else "any"
+    # Exactly this scope, like _find_related_observations: another scope's near-twin is not this one's to fold (#7546).
+    tags_match = "exact"
     # Dedup reads only the dense arm over observations — no keyword, no graph, no temporal window.
     # The keyword arm would rank every matching observation just to be thrown away, which on
     # large banks costs seconds per probe.
@@ -568,8 +569,8 @@ def _resolve_obs_tags_list(memory: dict[str, Any]) -> list[list[str]] | None:
     explicit list).
 
     ``shared`` resolves to ``[[]]`` — a single pass over the empty (untagged)
-    scope. The created observation carries no tags and recall/dedup match it with
-    ``tags_match="any"``, so every memory consolidates into one shared observation
+    scope. The created observation carries no tags and recall/dedup match the
+    untagged scope exactly, so every memory consolidates into one shared observation
     regardless of its own tags. Use it to deduplicate across volatile per-call
     provenance tags (e.g. per-session ids) without dropping those tags from the
     source facts.
@@ -1043,21 +1044,26 @@ class _FactBatchResponse(BaseModel):
         pool_text: dict[str, str],
         earlier_states: dict[str, str],
         stated_after: Callable[[str, str], bool],
-        marked: Callable[[str, str], bool],
+        earlier_state_notes: bool = True,
     ) -> _ConsolidationBatchResponse:
         """The writes this answer stands for.
 
+        The model judges what a fact says against an observation; the code judges when.
         ``stated_after(fact_id, observation_id)``: the observation was stated after the fact — the
-        code compares the times, gemma-4 got them wrong both ways. ``marked``: the prompt told the
-        model so (``(stated after this fact)`` or ``newer_than_input_facts``). A marked change adds
-        the fact to the observation as its earlier state, in brackets after the current text, most
-        recent first and at most :data:`_MAX_EARLIER_STATES` of them, and the fact creates nothing — its ``new`` would restate that earlier state as
-        current. The code writes that note, not the model: asked for it, gemini-3.1-flash-lite
-        wrote an older rule as the removal of the newer one ("until it was removed"), or repeated
-        the whole observation. An unmarked change was written as if the fact were newer: the
-        observation keeps its text and only cites the fact. ``earlier_states`` holds the batch's
-        facts as such notes (their date and sentence, no words of ours: the observation keeps its
-        own language), in the order they were listed.
+        code compares the times, gemma-4 got them wrong both ways. The prompt does not tell the
+        model: told, gemma-4 filed an older fact that said the same as a later observation as its
+        earlier state (#7302). A change or end of an observation stated after the fact adds the
+        fact to the observation as its earlier state, in brackets after the current text, most
+        recent first and at most :data:`_MAX_EARLIER_STATES` of them, and the fact creates
+        nothing — its ``new`` would restate that earlier state as current. The code writes that
+        note, not the model: asked for it, gemini-3.1-flash-lite wrote an older rule as the removal
+        of the newer one ("until it was removed"), or repeated the whole observation.
+        ``earlier_states`` holds the batch's facts as such notes (their date and sentence, no words
+        of ours: the observation keeps its own language), in the order they were listed. Without
+        ``earlier_state_notes`` (the scope has a mission, #7379) such a change writes no note: the
+        note is the fact's own sentence, never written under the mission, so it would carry what
+        the mission leaves out — into a shared scope, when facts are projected there. The
+        observation keeps its text and cites the fact, which still creates nothing.
         """
         fact_ids = list(earlier_states)
         notes: dict[str, list[str]] = {}
@@ -1109,13 +1115,16 @@ class _FactBatchResponse(BaseModel):
                 earlier = updates.get(oid)
                 base = earlier.text if earlier is not None else current
                 later = stated_after(f.fact_id, oid)
-                if change.effect == "repeats" or (later and not marked(f.fact_id, oid)):
+                if change.effect == "repeats":
                     text = base
                 elif later:
                     history = True
-                    notes.setdefault(oid, []).append(f"({earlier_states[f.fact_id]})")
-                    head = heads.setdefault(oid, base)
-                    text = _with_earlier_states(head, notes[oid])
+                    if not earlier_state_notes:
+                        text = base
+                    else:
+                        notes.setdefault(oid, []).append(f"({earlier_states[f.fact_id]})")
+                        head = heads.setdefault(oid, base)
+                        text = _with_earlier_states(head, notes[oid])
                 elif not change.text.strip():
                     # A newer fact's change with no new text (#6957): writing the old text would
                     # count the fact consolidated with the observation still stale. The caller
@@ -1843,6 +1852,12 @@ async def _fetch_unconsolidated_rows(
 _COUNT_LIMIT = 100_000
 
 
+def _fmt_pending(count: int) -> str:
+    """A pending count for logs: at the cap it is only a floor, so say so (#7582) — an unmarked
+    ``100000`` reads the same for a 100k and a 400k backlog, and frozen for a growing one."""
+    return f"{count}+" if count >= _COUNT_LIMIT else str(count)
+
+
 async def _count_unconsolidated_rows(
     conn,
     bank_id: str,
@@ -2030,8 +2045,8 @@ async def _run_consolidation_job(
         logger.debug(f"No new memories to consolidate for bank {bank_id}")
         return {"status": "no_new_memories", "bank_id": bank_id, "memories_processed": 0}
 
-    logger.info(f"[CONSOLIDATION] bank={bank_id} total_unconsolidated={total_count}")
-    perf.log(f"[1] Found {total_count} pending memories to consolidate")
+    logger.info(f"[CONSOLIDATION] bank={bank_id} total_unconsolidated={_fmt_pending(total_count)}")
+    perf.log(f"[1] Found {_fmt_pending(total_count)} pending memories to consolidate")
 
     # Initial durable progress snapshot so an operator polling the operation status
     # API sees the job has started and how much work it found, before the first batch
@@ -2437,7 +2452,7 @@ async def _run_consolidation_job(
             logger.info(
                 f"[CONSOLIDATION] bank={bank_id} llm_batch #{batch_num_local}"
                 f" ({len(llm_batch_local)} memories, {batch_perf.llm_calls} llm calls)"
-                f" | processed={cum_processed}/{total_count}"
+                f" | processed={cum_processed}/{_fmt_pending(total_count)}"
                 f" | {', '.join(timing_parts)}"
                 f" | created={local_stats['observations_created']}"
                 f" updated={local_stats['observations_updated']}"
@@ -2581,9 +2596,10 @@ async def _run_consolidation_job(
         )
     elif hit_round_limit:
         remaining = total_count - stats["memories_processed"]
+        remaining_text = f"at least {remaining}" if total_count >= _COUNT_LIMIT else f"~{remaining}"
         logger.info(
             f"[CONSOLIDATION] bank={bank_id} hit round limit of {max_memories_per_round} memories,"
-            f" ~{remaining} remaining. Re-queuing consolidation."
+            f" {remaining_text} remaining. Re-queuing consolidation."
         )
         await memory_engine.submit_async_consolidation(
             bank_id=bank_id,
@@ -3909,14 +3925,17 @@ async def _find_related_observations(
     """
     Find observations related to the given query using optimized recall.
 
-    SECURITY: Filters by tags using all_strict matching to prevent cross-tenant/cross-user
-    information leakage. Observations are only consolidated within the same tag scope.
+    Only observations of exactly this scope (``tags_match="exact"``): an observation's tags are
+    its scope, so a group must never see, update or delete another scope's observations. Matching
+    "at least these tags" let ``{a}`` rewrite ``{a, b}`` while the ``{a, b}`` group, holding a
+    different scope lock, rewrote it too, and one overwrote the other (#7546). The empty scope
+    matches untagged observations only.
 
     Uses max_tokens to naturally limit observations (no artificial count limit).
     Includes source memories with dates for LLM context.
 
     Args:
-        tags: Optional tags to filter observations (uses all_strict matching for security)
+        tags: The observation scope; matched exactly
         query_embedding: ``query`` already embedded with input_type="query"; None embeds it here.
 
     Returns:
@@ -3933,8 +3952,7 @@ async def _find_related_observations(
     if config is None:
         config = await memory_engine._config_resolver.resolve_full_config(bank_id, request_context)
 
-    # SECURITY: Use all_strict matching if tags provided to prevent cross-scope consolidation
-    tags_match = "all_strict" if tags else "any"
+    tags_match = "exact"
 
     # Create span for recall operation within consolidation
     tracer = get_tracer()
@@ -3986,16 +4004,9 @@ async def _find_related_observations(
 def _build_observations_for_llm(
     observations: "list[MemoryFact]",
     source_facts: "dict[str, MemoryFact]",
-    newest_input_fact: "datetime | None" = None,
     tz: tzinfo = timezone.utc,
 ) -> list[dict[str, Any]]:
-    """Serialize MemoryFact observations into dicts for the consolidation LLM prompt.
-
-    An observation stated after every input fact gets ``newer_than_input_facts: true``: the batch
-    is then older news for it, and the prompt's TIME section says it keeps its current value. The
-    model is told the comparison instead of making it: gemini-3.1-flash-lite read 09:48 as later than
-    10:48, or let a fact worded "was updated" win over the times it had just compared (#5938).
-    """
+    """Serialize MemoryFact observations into dicts for the consolidation LLM prompt."""
     obs_list = []
     for obs in observations:
         # Rows written before #4799 may repeat an id thousands of times; show each source once.
@@ -4008,9 +4019,6 @@ def _build_observations_for_llm(
         for key in ("occurred_start", "occurred_end", "mentioned_at"):
             if shown := _prompt_time(getattr(obs, key), tz):
                 obs_data[key] = shown
-        said = _stated_at(obs.mentioned_at)
-        if newest_input_fact and said and said > newest_input_fact:
-            obs_data["newer_than_input_facts"] = True
         source_memories = []
         for sid in unique_ids:
             sf = source_facts.get(sid)
@@ -4171,7 +4179,6 @@ async def _consolidate_batch_with_llm(
     ordered = sorted(memories, key=lambda m: fact_time[str(m["id"])] or datetime.min.replace(tzinfo=timezone.utc))
     obs_said = {str(o.id): _stated_at(o.mentioned_at) for o in union_observations}
     fact_said = {str(m["id"]): _stated_at(m.get("mentioned_at")) for m in memories}
-    newest_fact = max((t for t in fact_said.values() if t), default=None)
     # The prompt names facts F1.. and observations O1..: the answer quotes an id in every entry,
     # and a uuid is ~20 tokens against 2. Mapped back right after the call.
     alias = {str(m["id"]): f"F{i}" for i, m in enumerate(ordered, 1)}
@@ -4183,9 +4190,6 @@ async def _consolidate_batch_with_llm(
 
     def stated_after(fid: str, oid: str) -> bool:
         return bool((ft := fact_said.get(fid)) and (ot := obs_said.get(oid)) and ot > ft)
-
-    def newer_than_every_fact(oid: str) -> bool:
-        return bool(newest_fact and (ot := obs_said.get(oid)) and ot > newest_fact)
 
     def blank_corrections(answer: _FactBatchResponse) -> list[str]:
         """A fact not older than an observation it changes or ends, with no new ``text`` (#6957).
@@ -4207,7 +4211,7 @@ async def _consolidate_batch_with_llm(
         ]
 
     if union_observations:
-        obs_list = _build_observations_for_llm(union_observations, union_source_facts, newest_fact, tz)
+        obs_list = _build_observations_for_llm(union_observations, union_source_facts, tz)
         for o in obs_list:
             o["id"] = _short(str(o["id"]))
         # One observation per line, no indentation: the pool is nearly all of a batch's
@@ -4229,12 +4233,7 @@ async def _consolidate_batch_with_llm(
         # gemma-4 updated the first one about the right service — its port — with a change of
         # owner, and left "owned by team Atlas" standing; it does not search, it scans.
         if ids := (closest or {}).get(str(m["id"])):
-            # The time comparison per pair, done here: gemma-4 compares dates badly.
-            ids = [
-                f"{_short(oid)} (stated after this fact)" if stated_after(str(m["id"]), oid) else _short(oid)
-                for oid in ids
-            ]
-            text += f"\n  closest existing observations: {', '.join(ids)}"
+            text += f"\n  closest existing observations: {', '.join(_short(oid) for oid in ids)}"
         return text
 
     facts_lines = "\n".join(_fact_line(m) for m in ordered)
@@ -4334,8 +4333,7 @@ async def _consolidate_batch_with_llm(
                     for m in ordered
                 },
                 stated_after,
-                # What the prompt marked: a fact's closest observations, and those newer than every fact.
-                lambda fid, oid: oid in (closest or {}).get(fid, ()) or newer_than_every_fact(oid),
+                earlier_state_notes=not (config.observations_mission or "").strip(),
             )
             creates = response.creates
             # The answer's schema carries no cap on new observations: enforce the scope's here.

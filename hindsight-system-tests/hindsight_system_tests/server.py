@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import logging
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -31,11 +33,20 @@ logger = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 API_DIR = REPO_ROOT / "hindsight-api-slim"
 
-# A pg0 instance of its own, on a port nothing else uses. The api-slim suite and
-# the dev server share the default "hindsight" instance, and pointing system
-# tests at that one would both see their leftovers and block on their locks.
-PG0_INSTANCE = "hindsight-systest"
-PG0_PORT = 15499
+# A pg0 instance of its own, for this checkout only, on a free port, with its data inside
+# the checkout. Other suites and the dev server have instances of their own, and so does
+# every other git worktree: runs in two worktrees never wait on each other or see each
+# other's banks. Removing the checkout removes the database (Postgres stops once its data
+# folder is gone).
+PG0_INSTANCE = "hindsight-systest-{}-{}".format(
+    re.sub(r"[^A-Za-z0-9-]", "-", REPO_ROOT.name)[:30],
+    hashlib.sha256(str(REPO_ROOT).encode()).hexdigest()[:6],
+)
+PG0_DATA_DIR = REPO_ROOT / ".local-db" / "systest"
+#: Another database instead, e.g. ``postgresql://...``: for a machine where that pg0 instance
+#: belongs to another checkout (its migrations ahead of this branch's) or where starting one
+#: more embedded Postgres runs out of shared memory.
+DATABASE_URL = os.environ.get("HINDSIGHT_SYSTEST_DATABASE_URL") or f"pg0://{PG0_INSTANCE}?data_dir={PG0_DATA_DIR}"
 
 SERVER_STARTUP_TIMEOUT = 180.0
 
@@ -207,6 +218,9 @@ def stub_environment(stub_url: str) -> dict[str, str]:
         # private still fails, which is what keeps the guard under test.
         "HINDSIGHT_API_WEBHOOK_ALLOWED_HOSTS": "127.0.0.1",
         "HINDSIGHT_API_CONSOLIDATION_RECONCILE_INTERVAL_SECONDS": "5",
+        # A live session saves its conversation every 10 turn ends by default; a story is one or two
+        # turns, so it would only be saved when idle, ten minutes later.
+        "HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS": "1",
         # The knowledge banks' embedder reuses the memory banks' (the stub's lexical embeddings), so it
         # embeds text only: texts, and PDFs through their text layer.
         "HINDSIGHT_API_KB_EMBEDDINGS_PROVIDER": "text",
@@ -322,7 +336,7 @@ def _server_env(stub_url: str, extra_env: dict[str, str] | None) -> dict[str, st
 
     env.update(
         {
-            "HINDSIGHT_API_DATABASE_URL": f"pg0://{PG0_INSTANCE}:{PG0_PORT}",
+            "HINDSIGHT_API_DATABASE_URL": DATABASE_URL,
             "HINDSIGHT_API_LOG_LEVEL": "info",
             # Everything the server does by default stays on, background work
             # included. A retain enqueues observation extraction and can trigger

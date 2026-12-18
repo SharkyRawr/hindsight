@@ -25,7 +25,8 @@ TOOL_SEARCH_MENTAL_MODELS = {
             "existing mental model. Returns the best-matching pages IN FULL (`content`) as far as a token budget "
             "allows, and only a SNIPPET (`snippet`, the page opening) of each other hit with its size and last "
             "refresh time — call read_mental_models to read in full any of those that look like they answer "
-            "the question."
+            "the question. Hits come best first; `relevance` is where a page ranked, not how well it "
+            "matches, so judge a page by its text."
         ),
         "parameters": {
             "type": "object",
@@ -150,7 +151,7 @@ TOOL_EXPAND = {
     "type": "function",
     "function": {
         "name": "expand",
-        "description": "Get more context for one or more memories. Memory hierarchy: memory -> chunk -> document.",
+        "description": "Get the text a memory was extracted from (its chunk), for one or more memories.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -163,13 +164,8 @@ TOOL_EXPAND = {
                     "items": {"type": "string"},
                     "description": "Array of memory IDs from recall results (batch multiple for efficiency)",
                 },
-                "depth": {
-                    "type": "string",
-                    "enum": ["chunk", "document"],
-                    "description": "chunk: surrounding text chunk, document: full source document",
-                },
             },
-            "required": ["reason", "memory_ids", "depth"],
+            "required": ["reason", "memory_ids"],
         },
     },
 }

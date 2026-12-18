@@ -674,8 +674,8 @@ def create_llm_provider(
             ``litellm``, ``litellmrouter`` and ``bedrock`` — as the LiteLLM ``extra_headers``
             completion kwarg; other providers may opt in as needed.
         cache_affinity: Backend prompt-cache pinning mode, forwarded to the
-            ``OpenAICompatibleLLM`` branch, ``fireworks`` and ``nous`` (all three share the
-            OpenAI-compatible wire format): "none" (default), "xai_conv_id",
+            ``OpenAICompatibleLLM`` branch, ``fireworks``, ``nous``, ``openai-responses``
+            and ``chatgpt``. Supported modes are "none" (default), "xai_conv_id",
             "header", "openai_prompt_cache_key", or "auto". Providers on other branches do their own
             cache work or none at all. See ``engine/cache_affinity.py``.
         cache_affinity_header: HTTP header name required for explicit ``header`` mode.
@@ -960,6 +960,8 @@ def create_llm_provider(
             reasoning_effort=reasoning_effort,
             extra_body=extra_body,
             timeout=timeout,
+            cache_affinity=cache_affinity,
+            cache_affinity_header=cache_affinity_header,
         )
 
     elif provider_lower == "openai-responses":
@@ -975,9 +977,9 @@ def create_llm_provider(
             openai_service_tier=openai_service_tier,
             extra_body=extra_body,
             default_headers=default_headers,
+            timeout=timeout,
             cache_affinity=cache_affinity,
             cache_affinity_header=cache_affinity_header,
-            timeout=timeout,
         )
 
     elif provider_lower in (
@@ -1076,8 +1078,8 @@ class LLMProvider:
                 (OpenAI-compatible, Fireworks, Anthropic, Gemini/VertexAI, LiteLLM).
             default_headers: Custom headers passed as ``default_headers`` to provider SDK clients.
                 Used by operators routing through proxies / request-tracing middleware.
-            cache_affinity: Backend prompt-cache pinning mode for the OpenAI-compatible and
-                Fireworks providers ("none", "xai_conv_id", "header", "openai_prompt_cache_key",
+            cache_affinity: Backend prompt-cache pinning mode for the OpenAI-compatible, Responses,
+                Fireworks and Nous providers ("none", "xai_conv_id", "header", "openai_prompt_cache_key",
                 "auto"). Validated here for every provider so a typo never fails silently;
                 providers on other factory branches ignore it. Used verbatim — callers
                 resolve the per-operation/global fallback.

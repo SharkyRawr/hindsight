@@ -20,13 +20,14 @@
  * "Empty" means no git documents AND no survey-baseline marker: under `gitIngest: "none"` no git
  * document is ever written, and the markers are what show the repo was already surveyed (#5124).
  */
+import { LIVE_DECLARATION } from "./live";
 import { gitHeadSha, gitLogIsCurrent, hasGitHistory, commitsSince } from "./git";
 import { DEEPEN_DIFF_TARGET } from "./status";
 import { startBackgroundSeed } from "./seed";
 import { maybeAutoUpdate } from "./auto-update";
 import { syncCompanionSkill } from "./skill-sync";
 import { SURVEY_DOC_IDS, startCodebaseSurvey, type SurveyHarness } from "./survey";
-import { applyBankConfig, loadConfig } from "./config";
+import { applyBankConfig, loadConfig, isLive } from "./config";
 import { DAEMON_WAIT_SESSION_START_MS, ensureDaemon } from "./daemon";
 import type { Config } from "./config";
 import { bankProjectName, deriveBankIdOrSkip } from "./bank";
@@ -41,12 +42,14 @@ import { buildRetainStamp } from "./retain-stamp";
 import { detectLegacyClaudePlugin, legacyClaudePluginWarning } from "./legacy";
 import { HindsightClient, isNoAnswerError } from "./hindsight";
 import {
+  readSessionCache,
   resetSessionCache,
   sessionCacheFile,
   sessionRootDir,
   stashPendingContext,
   writeSessionCache,
 } from "./session-cache";
+import { commandHeaders } from "./header-command";
 
 /** Minimal client shape `buildSessionStartContext` needs. */
 interface SeedContextClient {
@@ -57,7 +60,7 @@ interface SeedContextClient {
   ): Promise<Set<string>>;
   // Optional: lets the git note see a git-log document written at a commit HEAD is behind
   // (gitLogIsCurrent). The minimal test clients omit it and keep the exact-HEAD check.
-  documentTags?(documentId: string): Promise<string[] | undefined>;
+  documentTags?(documentId: string, scopeTag: string): Promise<string[] | undefined>;
   listPages(opts?: { timeoutMs?: number }): Promise<unknown>;
   // Optional: reads the `sessionContext` entries. The minimal test clients omit them.
   getPage?: SessionContextClient["getPage"];
@@ -423,47 +426,60 @@ export async function buildSessionStartContext(args: {
     }
   }
 
+  // A live session has no memory tools (see mcp-server.ts), so no tool guide or page roster either:
+  // only the declaration, since the live session's notes are trusted only when the agent knows they
+  // are coming (see LIVE_DECLARATION).
+  let additionalContext = LIVE_DECLARATION;
   let pages: PageRef[] = [];
-  if (!noAnswer) {
-    try {
-      pages = parsePageList(await client.listPages({ timeoutMs: cfg.injectTimeoutMs }));
-    } catch (e) {
-      noAnswer = isNoAnswerError(e);
-      if (client.pagesSupported === false) {
-        diag(harness, "pages_unavailable", { bank: bankId });
+  if (!isLive(cfg, harness)) {
+    if (!noAnswer) {
+      try {
+        pages = parsePageList(await client.listPages({ timeoutMs: cfg.injectTimeoutMs }));
+      } catch (e) {
+        noAnswer = isNoAnswerError(e);
+        if (client.pagesSupported === false) {
+          diag(harness, "pages_unavailable", { bank: bankId });
+        }
+        /* fail-open preamble */
       }
-      /* fail-open preamble */
     }
-  }
-  let additionalContext = buildPagesPreamble(pages, toolGuideOpts(cfg));
-  if (!noAnswer && client.getPage && client.getMentalModel) {
-    const pinned = await loadSessionContext(
-      { getPage: client.getPage.bind(client), getMentalModel: client.getMentalModel.bind(client) },
-      cfg.sessionContext,
-      harness
-    );
-    if (pinned) additionalContext += `\n\n${pinned}`;
+    additionalContext = buildPagesPreamble(pages, toolGuideOpts(cfg));
+    if (!noAnswer && client.getPage && client.getMentalModel) {
+      const pinned = await loadSessionContext(
+        {
+          getPage: client.getPage.bind(client),
+          getMentalModel: client.getMentalModel.bind(client),
+        },
+        cfg.sessionContext,
+        harness
+      );
+      if (pinned) additionalContext += `\n\n${pinned}`;
+    }
   }
   // An empty page roster is NOT an empty bank: a bank with memories and no pages still answers a
   // reflect (#5209), so only the confirmed-empty probe above defers it.
   const deferInitialReflect = bankEmpty;
 
-  // The banner shows on EVERY session — Hindsight's presence is part of the product, not a
+  // By default the banner shows on EVERY session — Hindsight's presence is part of the product, not a
   // one-time setup note. Wording tracks the bank state: cold = "learning", else "remembering";
   // warm banners also condense the syncStatus contract into a git-sync phrase.
-  let gitNote: string | undefined;
-  if (gitDocIds) {
-    gitNote = await gitSyncNote({
-      client,
-      cwd,
-      gitIds: gitDocIds,
-      mode: cfg.gitIngest,
-      cold: cold === true,
-    }).catch(() => undefined);
+  // showHookNotices: false drops the routine banner (Codex renders every systemMessage as a
+  // warning box, #7530); the unreachable-server banner is a real problem and always shows.
+  if (noAnswer) {
+    systemMessage = buildUnreachableBanner(bankId, cfg.apiUrl, args.color === true);
+  } else if (cfg.showHookNotices) {
+    let gitNote: string | undefined;
+    if (gitDocIds) {
+      gitNote = await gitSyncNote({
+        client,
+        cwd,
+        gitIds: gitDocIds,
+        mode: cfg.gitIngest,
+        cold: cold === true,
+      }).catch(() => undefined);
+    }
+    systemMessage = buildSeedBanner(bankId, cold === true, gitNote, args.color === true);
   }
-  systemMessage = noAnswer
-    ? buildUnreachableBanner(bankId, cfg.apiUrl, args.color === true)
-    : buildSeedBanner(bankId, cold === true, gitNote, args.color === true);
 
   // The old per-agent plugin keeps running next to this one until the user removes it — say so
   // where they will see it. Only Claude Code had that plugin.
@@ -471,7 +487,8 @@ export async function buildSessionStartContext(args: {
     args.detectLegacyPlugin ?? (harness === "claude-code" ? detectLegacyClaudePlugin : undefined);
   const legacyPlugin = detectLegacy?.(cwd);
   if (legacyPlugin) {
-    systemMessage += `\n${legacyClaudePluginWarning(legacyPlugin)}`;
+    const warning = legacyClaudePluginWarning(legacyPlugin);
+    systemMessage = systemMessage ? `${systemMessage}\n${warning}` : warning;
     diag(harness, "legacy_plugin_active", { plugin: legacyPlugin });
   }
 
@@ -553,6 +570,7 @@ export async function runSessionStartHook(
       apiUrl: cfg.apiUrl,
       apiToken: cfg.apiToken,
       headers: cfg.apiHeaders,
+      headersProvider: commandHeaders(cfg.apiHeadersCommand),
       bank: bankId,
       // The repository the pages are scoped to, by the rule deepen.ts and the long-lived hosts use:
       // only a bank that is this repo's own, not one mapPathToBank or a `banks.<id>.bank` rename
@@ -560,7 +578,8 @@ export async function runSessionStartHook(
       // pages whenever deepen does not run (#6932); without a project it wrote the shared-bank
       // scope sentence, deepen wrote this repo's back, and every flip re-queued a refresh of every
       // page (#7051).
-      project: resolved.bankId === derived ? bankProjectName(cfg, cwd, sessionRoot) : undefined,
+      project:
+        resolved.bankId === derived ? bankProjectName(cfg, cwd, sessionRoot, harness) : undefined,
       maxParallelRetains: cfg.maxParallelRetains,
       observationScopes: cfg.observationScopes,
       // Seeds the pages itself when deepen does not run (no git history, gitIngest "none"), so
@@ -581,12 +600,21 @@ export async function runSessionStartHook(
     // user-facing message as the legacy-plugin warning — the banner is the only visible channel.
     if (mcpHint)
       out.systemMessage = out.systemMessage ? `${out.systemMessage}\n${mcpHint}` : mcpHint;
-    if (out.deferInitialReflect && sessionId) {
-      writeSessionCache(sessionCacheFile(harness, sessionId), { deferInitialReflect: true });
-    }
     if (spec.deferContextToToolHook && out.additionalContext && sessionId) {
       stashPendingContext(harness, sessionId, out.additionalContext);
       out.additionalContext = undefined;
+    }
+    // What the prompt hook reads from this start: a new bank (defer one reflect), and whether the
+    // preamble went out from here, so turn 1 need not send its tool guide again (#7222). Merged into
+    // what is there: a resumed session keeps its turn count.
+    const preambleDelivered = out.additionalContext ? true : undefined;
+    if ((out.deferInitialReflect || preambleDelivered) && sessionId) {
+      const cacheFile = sessionCacheFile(harness, sessionId);
+      writeSessionCache(cacheFile, {
+        ...readSessionCache(cacheFile),
+        ...(out.deferInitialReflect ? { deferInitialReflect: true } : {}),
+        preambleDelivered,
+      });
     }
     // The lifecycle computes one host-neutral output; the registry owns each host's wire schema.
     const payload = spec.emit(out);

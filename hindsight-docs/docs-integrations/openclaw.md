@@ -92,6 +92,10 @@ The plugin will automatically capture conversations after each turn and inject r
 
 **Feedback Loop Prevention:** The plugin automatically strips injected memory tags (`<hindsight_memories>`) before storing conversations. This prevents recalled memories from being re-extracted as new facts, which would cause exponential memory growth and duplicate entries.
 
+**Only real conversation is saved:** Tool lookups (`tool_search`/`tool_describe`, code-mode `catalog.search`/`describe()`) and the results of Hindsight's own tools are left out of what is saved, so tool descriptions don't turn into memories. Messages that another plugin pushes into a run (for example an Advisor correction) are not saved as something the user said, and don't count as turns.
+
+**Clean recall queries:** OpenClaw's own markers are removed from the auto-recall query: `[media attached: …]` notes, inter-session wrappers and external-content frames. A turn with only an image skips recall; a turn with a caption recalls on the caption.
+
 Traditional memory systems give agents a `search_memory` tool - but models don't use it consistently. Auto-recall solves this by injecting memories automatically before every turn.
 
 ## Configuration
@@ -152,10 +156,11 @@ Optional settings in `~/.openclaw/openclaw.json`:
 - `recallMinScores` - Optional score floors for auto-recall, keyed by stage (for example `{"reranker": 0.3}`). Missing fields impose no floor; memories with missing or `null` scores pass. Reranker scores are query-local, so use this as a garbage gate rather than a calibrated relevance dial.
 - `recallContextTurns` - Number of prior user turns to include in the recall query (default: `1`).
 - `recallMaxQueryChars` - Max characters for the composed recall query (default: `800`).
+- `recallTimeoutMs` - Deadline for the auto-recall request, in ms (default: `10000`, minimum `1000`). Raise it if recall times out with a high `recallBudget`. The plugin gives OpenClaw's `before_prompt_build` hook this value plus 5 s, so values above OpenClaw's default 15 s take effect; a `plugins.entries.hindsight-openclaw.hooks.timeouts.before_prompt_build` override, if set, still takes precedence.
 - `recallPromptPreamble` - Custom preamble text placed above recalled memories. Overrides the built-in guidance text.
 - `recallInjectionPosition` - Where to inject recalled memories: `"user"` (default), `"prepend"`, or `"append"`. The default injects before the user message and preserves the system prompt cache. Use `"prepend"` or `"append"` when memories need system-level context.
 - `recallRoles` - Which message roles to include when composing the contextual recall query (default: `["user", "assistant"]`).
-- `retainEveryNTurns` - Retain every Nth turn (default: `1` = every turn). Values > 1 enable chunked retention. When a session ends (`/new`, `/reset`, gateway stop) the turns since the last retain are flushed; on SQLite-backed OpenClaw this needs 2026.10.1 or newer.
+- `retainEveryNTurns` - Retain every Nth turn (default: `1` = every turn). Values > 1 enable chunked retention. When a session ends (`/new`, `/reset`, gateway stop) the turns since the last retain are flushed; on SQLite-backed OpenClaw this needs 2026.10.1 or newer. After `/new` or `/reset` the plugin starts a new document (`openclaw:<sessionKey>:reset:<id>`), and a window never reaches back past the reset; this needs OpenClaw 2026.11.8 or newer.
 - `senderPrefixPattern` - Regex matching a human display-name prefix that some channels prepend to the user's text (e.g. `Alice: today weather?`). Supply the name part only — `Alice|Bob` or `[A-Za-z ]{1,20}` — the `:` separator and anchoring are added by the plugin. When set, the prefix is stripped from both the recall query and the retained transcript, so the sender's name no longer pollutes vector search or get extracted as a fact. Unset (default) strips nothing; an invalid regex is ignored.
 - `retainOverlapTurns` - Extra prior turns included when chunked retention fires (default: `0`).
 - `debug` - Enable debug logging (default: `false`).
@@ -278,6 +283,8 @@ By default, the plugin retains `user` and `assistant` messages after each turn. 
 
 - `autoRetain` - Set to `false` to disable automatic retention entirely (useful if you handle retention yourself)
 - `retainRoles` - Controls which message roles are included in the retained transcript. Only messages from the last user message onward are retained each turn, preventing duplicate storage.
+- `retainFormat` - How the conversation is serialized (default: `"json"`). `"json"` sends a structured array of `{role, content}` messages; `"text"` sends the legacy `[role: x] … [x:end]` markers.
+- `retainToolCalls` - With `retainFormat: "json"`, keep tool calls and their results in the saved transcript (default: `true`). Tool results are truncated at 2000 characters. Hindsight's own tools and OpenClaw tool discovery are always left out, call and result. Set `false` to save text only.
 
 ### LLM Configuration
 
@@ -403,6 +410,39 @@ tail -f /tmp/openclaw/openclaw-*.log | grep Hindsight
 ```
 
 If you see daemon startup messages instead, verify your configuration is correct.
+
+## Backfilling existing history
+
+The package includes a backfill CLI that imports past OpenClaw sessions into Hindsight.
+
+It reads sessions through the running OpenClaw Gateway (`sessions.list` + `chat.history`), which works on OpenClaw 2026.10+ whether sessions live in SQLite or PostgreSQL. If the Gateway can't be reached it falls back to the old `agents/<agent>/sessions/*.jsonl` files. Each session spawns an `openclaw gateway call`, so a large gateway takes a few seconds per session.
+
+Like live saving, it skips cron, heartbeat and subagent sessions (unless `skipOperationalSessions: false`) and sessions matching `ignoreSessionPatterns` or `statelessSessionPatterns`.
+
+With the default `--bank-strategy mirror-config`, each session goes to the bank live saving would have used, and sessions live saving would have skipped are skipped (for example CLI runs, which have no message provider, and providers in `excludeProviders`). When the bank depends on the user (`dynamicBankGranularity` includes `user`, the default), the backfill needs to know who sent the messages. It can tell for Control UI and `chat.send` sessions and for direct chats, whose session key names the user. Other sessions, such as group chats, are skipped rather than guessed. Each skipped session is printed with the reason. To import them anyway, use `--bank-strategy agent` or `--bank-strategy fixed`.
+
+```bash
+npx --package @vectorize-io/hindsight-openclaw hindsight-openclaw-backfill \
+  --openclaw-root ~/.openclaw \
+  --dry-run
+```
+
+Useful options:
+
+- `--agent <id>` limit import to selected agents
+- `--source auto|gateway|files` where sessions are read from (default `auto`: the Gateway, or the files if it can't be reached)
+- `--exclude-archive` ignore `sessions-archive-from-migration_backup`
+- `--bank-strategy mirror-config|agent|fixed`
+- `--resume` skip only entries already finalized as completed
+- `--checkpoint <path>` store progress outside the default location
+- `--wait-until-drained` block until the touched bank queues have finished and checkpoint state can be finalized
+
+**Backfilled memories wait for consolidation.** With the default `recallTypes: ["observation"]`, recall only sees a fact once Hindsight has consolidated it into an observation, which can take hours after a large backfill. To see them right away, recall the raw types too and drop the duplicates consolidation already covers:
+
+```bash
+openclaw config set plugins.entries.hindsight-openclaw.config.recallTypes '["observation","world","experience"]'
+openclaw config set plugins.entries.hindsight-openclaw.config.preferObservations true
+```
 
 ## Inspecting Memories
 

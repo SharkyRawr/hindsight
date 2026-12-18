@@ -378,6 +378,28 @@ class RecallScores(BaseModel):
     )
 
 
+class PageSearchScores(BaseModel):
+    """Per-hit scores of page and mental-model search: recall's ``RecallScores`` without
+    ``reranker``, since page search never runs one. Same field names and meanings, so a
+    caller reads a page hit the way it reads a memory.
+
+    ``final`` is the value hits are ranked by; ``semantic`` and ``keyword`` are the raw
+    per-arm scores the ``min_scores`` floors compare against.
+    """
+
+    final: float = Field(
+        description="Final ranking score: rank fusion of the semantic and keyword arms, 0-1, where 1.0 means "
+        "every arm placed this hit first. A rank, not a match quality, so only comparable within one result set."
+    )
+    semantic: float | None = Field(
+        default=None, description="Vector cosine similarity (0-1). None if this result was not surfaced semantically."
+    )
+    keyword: float | None = Field(
+        default=None,
+        description="Keyword/full-text (BM25) score (>= 0, unbounded). None if this result was not surfaced by keyword search.",
+    )
+
+
 class RerankOptions(BaseModel):
     """What the decision-model reranker does beyond ordering. Each field left unset (null) uses the
     bank/global config; neither has any effect unless a decision model is set up for recall."""
@@ -726,6 +748,10 @@ class ReflectResult(BaseModel):
     )
 
     text: str = Field(description="The formulated answer text")
+    abstained: bool = Field(
+        default=False,
+        description="True when the request allowed no answer and memory held nothing that answers it; text is empty.",
+    )
     document: Any | None = Field(
         default=None,
         exclude=True,
@@ -1257,3 +1283,43 @@ class MentalModelTrigger(BaseModel):
                 "a mental model refreshes either after consolidation or on a cron schedule, not both."
             )
         return self
+
+
+class DocumentDeleteCounts(BaseModel):
+    """What a bulk document delete removes, counted across the whole selection: an observation
+    built on several selected documents counts once, and a surviving source shared by several
+    removed observations is requeued once."""
+
+    documents: int = Field(default=0, description="Documents deleted.")
+    memory_units: int = Field(default=0, description="Memory units extracted from those documents.")
+    observations: int = Field(
+        default=0, description="Distinct observations removed because one of their sources is deleted."
+    )
+    sources_requeued: int = Field(
+        default=0,
+        description="Distinct surviving facts (from other documents) reset for re-consolidation because an "
+        "observation they fed was removed.",
+    )
+
+
+# The most memory ids one bulk invalidate takes: Oracle caps an IN list at 1,000, so the
+# store reads and deletes the whole request in single statements.
+MAX_MEMORY_IDS_PER_INVALIDATE = 1000
+
+
+# What a bulk invalidate did with one memory id.
+MemoryInvalidateStatus = Literal["invalidated", "already_invalidated", "not_found", "not_curatable"]
+
+
+class MemoryInvalidateResult(BaseModel):
+    """One id's outcome in a bulk invalidate."""
+
+    memory_id: str
+    # Own title: the generated Rust client names inline enums by title, and a bare "Status"
+    # collided with the operation-status enum of the same name.
+    status: MemoryInvalidateStatus = Field(
+        title="MemoryInvalidateStatus",
+        description="'invalidated': moved to the archive by this call. 'already_invalidated': it was "
+        "archived before (its recorded reason is left as it was). 'not_found': no such memory in this "
+        "bank. 'not_curatable': an observation, which is derived and cannot be invalidated.",
+    )

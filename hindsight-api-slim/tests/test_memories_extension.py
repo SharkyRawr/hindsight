@@ -845,28 +845,6 @@ class InMemoryMemories(MemoriesExtension):
         ]
         return [PageMatch(page_id=e.page_id, score=1.0) for e in hits][:limit]
 
-    async def search_pages_semantic(
-        self,
-        bank_id,
-        *,
-        embedding,
-        limit,
-        tags=None,
-        tags_match="any",
-        tag_groups=None,
-        exclude_ids=None,
-    ):
-        self.calls.append("search_pages_semantic")
-        from hindsight_api.engine.memories.base import PageMatch
-
-        excluded = set(exclude_ids or ())
-        hits = [
-            e
-            for e in self._pages(bank_id).values()
-            if e.page_id not in excluded and (not tags or set(tags) & set(e.tags))
-        ]
-        return [PageMatch(page_id=e.page_id, score=0.9) for e in hits][:limit]
-
     async def list_pages(self, bank_id):
         self.calls.append("list_pages")
         from hindsight_api.engine.memories.base import PageRef
@@ -934,9 +912,15 @@ class _InMemoryRetainSession(RetainSession):
                 if stored != part.expect_content_hash:
                     raise StoreWriteConflict(f"document {part.document_id} moved under this retain")
         unit_ids: dict[str, list[str]] = {}
+        # The first part of a document supplies its record: body, hash and metadata, the metadata
+        # REPLACING the stored map, as a store's write does. A later part of the same retain may
+        # carry no body at all (the pipeline frees it as it streams).
+        first_parts: set[str] = set()
         for part in self._parts:
             # Session parts carry FactRecord objects and the store's document schema,
             # not the SQL pipeline's processed facts or an alternate chunks/text shape.
+            is_first = part.document_id not in first_parts
+            first_parts.add(part.document_id)
             if part.document_id not in self._store.documents:
                 await self._store.put_document(
                     bank_id=self._bank_id,
@@ -948,9 +932,11 @@ class _InMemoryRetainSession(RetainSession):
                     metadata=part.metadata,
                 )
             doc = self._store.documents[part.document_id]
-            if part.document_body is not None:
-                doc["original_text"] = part.document_body
-            doc["content_hash"] = part.content_hash
+            if is_first:
+                if part.document_body is not None:
+                    doc["original_text"] = part.document_body
+                doc["content_hash"] = part.content_hash
+                doc["metadata"] = dict(part.metadata or {})
             if part.chunk_texts:
                 # `chunk_offset` is per document, so a part is placed at its offset rather than
                 # appended — two parts of one document can arrive in either order.
@@ -2771,6 +2757,10 @@ async def test_a_resumed_streaming_retain_reports_a_store_owned_documents_unit_i
         async def fetchrow(self, sql, *args):
             assert "async_operations" in sql, sql
             return {"result_metadata": {"facts_committed_document_ids": ["doc-1"], "unit_ids_count": 2}}
+
+        @staticmethod
+        def parse_json(value):
+            return value
 
     @asynccontextmanager
     async def _checkpoint_only(_pool):

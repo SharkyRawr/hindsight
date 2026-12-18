@@ -139,6 +139,7 @@ describe("claude-code installer", () => {
     expect(run(["install", "claude-code"], ctx)).toBe(0);
     const settings = readJson(settingsPath(ctx));
     const hooks = settings.hooks;
+    // No PostToolUse: the live session's tool hook is installed only when the config asks for it.
     expect(Object.keys(hooks).sort()).toEqual(["SessionStart", "Stop", "UserPromptSubmit"]);
     const inner = (ev: string) => hooks[ev][0].hooks[0];
     expect(inner("SessionStart").command).toContain(join(ctx.dist, "claude-sessionstart-hook.js"));
@@ -150,6 +151,21 @@ describe("claude-code installer", () => {
     for (const ev of ["SessionStart", "UserPromptSubmit", "Stop"]) {
       expect(inner(ev).type).toBe("command");
     }
+  });
+
+  it("registers the live session as a short PostToolUse hook on every tool, when the config asks for thoughts", () => {
+    // Not Claude Code's `async`: its context never arrives mid-task. The hook hands over a ready note
+    // and detaches the review. No matcher: a heads-up rides the first read, before any edit.
+    const ctx = makeCtx();
+    writeJsonAt(join(ctx.home, ".hindsight", "coding-agent.json"), {
+      banks: { "coding-agent::repo": { autoInject: "thoughts" } },
+    });
+    expect(run(["install", "claude-code"], ctx)).toBe(0);
+    const [group] = readJson(settingsPath(ctx)).hooks.PostToolUse;
+    expect(group.matcher).toBeUndefined();
+    expect(group.hooks[0]).toMatchObject({ type: "command", timeout: 10 });
+    expect(group.hooks[0].async).toBeUndefined();
+    expect(group.hooks[0].command).toContain(join(ctx.dist, "claude-live-hook.js"));
   });
 
   it("preserves pre-existing foreign hook entries and appends ours", () => {
@@ -1368,11 +1384,24 @@ describe("codebuddy installer MCP file chain", () => {
 describe("codex installer", () => {
   const hooksPath = (ctx: InstallCtx) => join(ctx.home, ".codex", "hooks.json");
   const tomlPath = (ctx: InstallCtx) => join(ctx.home, ".codex", "config.toml");
-  it("install writes the 3 hook events into hooks.json", () => {
+  it("install writes the 3 hook events, and the live session's PostToolUse when asked, into hooks.json", () => {
     const ctx = makeCtx();
     expect(run(["install", "codex"], ctx)).toBe(0);
+    expect(Object.keys(readJson(hooksPath(ctx)).hooks).sort()).toEqual([
+      "SessionStart",
+      "Stop",
+      "UserPromptSubmit",
+    ]);
+    writeJsonAt(join(ctx.home, ".hindsight", "coding-agent.json"), { autoInject: "thoughts" });
+    expect(run(["install", "codex"], ctx)).toBe(0);
     const hooks = readJson(hooksPath(ctx)).hooks;
-    expect(Object.keys(hooks).sort()).toEqual(["SessionStart", "Stop", "UserPromptSubmit"]);
+    expect(Object.keys(hooks).sort()).toEqual([
+      "PostToolUse",
+      "SessionStart",
+      "Stop",
+      "UserPromptSubmit",
+    ]);
+    expect(hooks.PostToolUse[0].hooks[0].command).toContain("codex-live-hook.js");
     expect(hooks.SessionStart[0].hooks[0].command).toContain("codex-sessionstart-hook.js");
     expect(hooks.UserPromptSubmit[0].hooks[0].command).toContain("codex-hook.js");
     expect(hooks.Stop[0].hooks[0].command).toContain("codex-stop-hook.js");
@@ -1921,42 +1950,42 @@ describe("opencode installer", () => {
   });
 });
 
-describe.each([{ harness: "pi", dir: [".pi", "agent"] }])(
-  "$harness installer",
-  ({ harness, dir }) => {
-    const cfgPath = (ctx: InstallCtx) => join(ctx.home, ...dir, "settings.json");
-    const entry = (ctx: InstallCtx) => join(ctx.pkgRoot, "dist", `${harness}.js`);
+describe.each([
+  { harness: "pi", dir: [".pi", "agent"] },
+  { harness: "omo", dir: [".omo", "agent"] },
+])("$harness installer", ({ harness, dir }) => {
+  const cfgPath = (ctx: InstallCtx) => join(ctx.home, ...dir, "settings.json");
+  const entry = (ctx: InstallCtx) => join(ctx.pkgRoot, "dist", `${harness}.js`);
 
-    it("install adds the built extension to the extensions array exactly once, even across reinstalls", () => {
-      const ctx = makeCtx();
-      expect(run(["install", harness], ctx)).toBe(0);
-      run(["install", harness], ctx);
-      expect(readJson(cfgPath(ctx)).extensions).toEqual([entry(ctx)]);
-    });
+  it("install adds the built extension to the extensions array exactly once, even across reinstalls", () => {
+    const ctx = makeCtx();
+    expect(run(["install", harness], ctx)).toBe(0);
+    run(["install", harness], ctx);
+    expect(readJson(cfgPath(ctx)).extensions).toEqual([entry(ctx)]);
+  });
 
-    it("preserves other extension entries", () => {
-      const ctx = makeCtx();
-      writeJsonAt(cfgPath(ctx), { extensions: ["/some/other/ext.js"] });
-      run(["install", harness], ctx);
-      expect(readJson(cfgPath(ctx)).extensions).toEqual(["/some/other/ext.js", entry(ctx)]);
-    });
+  it("preserves other extension entries", () => {
+    const ctx = makeCtx();
+    writeJsonAt(cfgPath(ctx), { extensions: ["/some/other/ext.js"] });
+    run(["install", harness], ctx);
+    expect(readJson(cfgPath(ctx)).extensions).toEqual(["/some/other/ext.js", entry(ctx)]);
+  });
 
-    it("uninstall removes our entry and deletes the extensions key when empty", () => {
-      const ctx = makeCtx();
-      run(["install", harness], ctx);
-      run(["uninstall", harness], ctx);
-      expect(readJson(cfgPath(ctx)).extensions).toBeUndefined();
-    });
+  it("uninstall removes our entry and deletes the extensions key when empty", () => {
+    const ctx = makeCtx();
+    run(["install", harness], ctx);
+    run(["uninstall", harness], ctx);
+    expect(readJson(cfgPath(ctx)).extensions).toBeUndefined();
+  });
 
-    it("uninstall keeps the extensions key when other entries remain", () => {
-      const ctx = makeCtx();
-      writeJsonAt(cfgPath(ctx), { extensions: ["/some/other/ext.js"] });
-      run(["install", harness], ctx);
-      run(["uninstall", harness], ctx);
-      expect(readJson(cfgPath(ctx)).extensions).toEqual(["/some/other/ext.js"]);
-    });
-  }
-);
+  it("uninstall keeps the extensions key when other entries remain", () => {
+    const ctx = makeCtx();
+    writeJsonAt(cfgPath(ctx), { extensions: ["/some/other/ext.js"] });
+    run(["install", harness], ctx);
+    run(["uninstall", harness], ctx);
+    expect(readJson(cfgPath(ctx)).extensions).toEqual(["/some/other/ext.js"]);
+  });
+});
 
 // Prime Agent 0.10 (Rust) loads no extensions and has no hooks: it is wired as an MCP server plus
 // a global context block, and the 0.9 extension entry is cleaned up.
@@ -2071,6 +2100,7 @@ describe("pi-family companion skill", () => {
   // fixed name, so installing there would make `uninstall pi` delete their copy too.
   const HOSTS: [string, string[]][] = [
     ["pi", [".pi", "agent", "skills"]],
+    ["omo", [".omo", "agent", "skills"]],
     ["prime-agent", [".prime", "agent", "skills"]],
   ];
 
@@ -2664,7 +2694,9 @@ describe("run() CLI behavior", () => {
       "opencode2",
       "kilo",
       "pi",
+      "omo",
       "prime-agent",
+      "amp",
       "claude-code",
       "codex",
       "antigravity-cli",
@@ -2715,7 +2747,9 @@ describe("MCP registrations name the calling harness", () => {
     "opencode2",
     "kilo",
     "pi",
+    "omo",
     "prime-agent",
+    "amp",
     "dsh",
     "dcode",
     "traecode",
@@ -3380,8 +3414,9 @@ describe("every installed companion skill is kept current by the session-start s
   /** Hosts that install no skill at all, and why — so a host that silently STOPS installing one
    *  fails here instead of passing as "nothing to check". opencode (both major versions) and its
    *  Kilo fork have no skills mechanism; Devin and Dcode read no user-level skills directory
-   *  either. */
-  const NO_SKILL_MECHANISM = ["dcode", "devin-cli", "kilo", "opencode", "opencode2"];
+   *  either. Amp has skills, but only from a plugin's own cache directory: its plugin copies and
+   *  registers them on load (harness/amp-plugin.ts), so the installer writes none. */
+  const NO_SKILL_MECHANISM = ["amp", "dcode", "devin-cli", "kilo", "opencode", "opencode2"];
 
   it("lands in the mapped directory and is refreshed there, for every host that has one", async () => {
     const { syncCompanionSkill } = await import("./core/skill-sync");
@@ -3434,5 +3469,32 @@ describe("importSkipOriginators (#5507)", () => {
     const byPath = resolveConfig({ paths: { [repo]: { skipOriginators: ["Claude Code"] } } });
     expect(importSkipOriginators(byPath, "codex", repo)).toEqual(["Claude Code"]);
     expect(importSkipOriginators(resolveConfig(), "codex", repo)).toEqual([]);
+  });
+});
+
+describe("amp installer", () => {
+  const pluginPath = (ctx: InstallCtx) =>
+    join(ctx.home, ".config", "amp", "plugins", "hindsight-coding-agents.ts");
+
+  it("writes one plugin file that re-exports the packaged amp bundle", () => {
+    const ctx = makeCtx();
+    expect(run(["install", "amp"], ctx)).toBe(0);
+    const text = readFileSync(pluginPath(ctx), "utf8");
+    expect(text).toContain(
+      `export { default } from ${JSON.stringify(join(ctx.pkgRoot, "dist", "amp.js"))}`
+    );
+    // Amp only reads a static string literal for the description.
+    expect(text).toMatch(/^export const description = "[^"]{1,300}"$/m);
+  });
+
+  it("uninstall removes our file and leaves a user's own plugin alone", () => {
+    const ctx = makeCtx();
+    run(["install", "amp"], ctx);
+    run(["uninstall", "amp"], ctx);
+    expect(existsSync(pluginPath(ctx))).toBe(false);
+
+    writeFileSync(pluginPath(ctx), "export default () => {}\n");
+    run(["uninstall", "amp"], ctx);
+    expect(existsSync(pluginPath(ctx))).toBe(true);
   });
 });

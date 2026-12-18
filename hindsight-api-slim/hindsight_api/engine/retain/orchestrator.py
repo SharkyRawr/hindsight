@@ -12,10 +12,10 @@ import logging
 import time
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ...extensions.memory_defense import (
     DefenseAction,
@@ -68,6 +68,12 @@ class MemoryDefenseAllBlockedError(Exception):
     def __init__(self, violations: list[BlockedViolation]) -> None:
         self.violations = violations
         super().__init__(f"all {len(violations)} items blocked by Memory Defense policy")
+
+
+# Scan chunking reads a whole conversation at once and cuts it itself (see engine/retain/scan.py), so a
+# conversation is stored as one chunk here; any other text is chunked as usual.
+# ponytail: a conversation over this size is still cut, each part split alone.
+_WHOLE_DOCUMENT_CHARS = 2_000_000
 
 
 async def _oracle_append_operation_metadata(
@@ -148,7 +154,41 @@ async def _persist_facts_committed_checkpoint(
     )
 
 
-async def _persist_operation_document_id(conn: Any, table: str, operation_id: str, document_id: str) -> None:
+async def _operation_committed_document(pool: Any, operation_id: str | None, document_id: str) -> bool:
+    """Whether this operation already stamped the document's crash-recovery checkpoint.
+
+    Read by an operation that runs again after its worker died: what it committed before the
+    restart is what it can skip now.
+    """
+    if not operation_id:
+        return False
+    async with acquire_with_retry(pool) as conn:
+        row = await conn.fetchrow(
+            f"SELECT result_metadata FROM {fq_table('async_operations')} WHERE operation_id = $1",
+            uuid.UUID(operation_id),
+        )
+        metadata = (conn.parse_json(row["result_metadata"]) if row else None) or {}
+    committed_doc_ids = metadata.get("facts_committed_document_ids") or []
+    if document_id in committed_doc_ids:
+        return True
+    # Legacy path: operations created before per-document checkpoint tracking only wrote
+    # facts_committed=true without document IDs. Treat those as committed only for single-doc
+    # operations.
+    document_ids = metadata.get("document_ids") or []
+    return bool(
+        metadata.get("facts_committed")
+        and not committed_doc_ids
+        and (len(document_ids) <= 1 or document_ids == [document_id])
+    )
+
+
+async def _persist_operation_document_id(
+    conn: Any,
+    table: str,
+    operation_id: str,
+    document_id: str,
+    list_key: Literal["document_ids", "appended_document_ids"] = "document_ids",
+) -> None:
     """Record a document id on an async operation for retry-safe retention.
 
     PostgreSQL can update the JSON atomically with jsonb operators. Oracle has
@@ -157,7 +197,7 @@ async def _persist_operation_document_id(conn: Any, table: str, operation_id: st
     """
     operation_uuid = uuid.UUID(operation_id)
     if conn.backend_type == "oracle":
-        await _oracle_append_operation_metadata(conn, table, operation_uuid, "document_ids", document_id)
+        await _oracle_append_operation_metadata(conn, table, operation_uuid, list_key, document_id)
         return
 
     await conn.execute(
@@ -165,11 +205,11 @@ async def _persist_operation_document_id(conn: Any, table: str, operation_id: st
         UPDATE {table}
         SET result_metadata = jsonb_set(
             COALESCE(result_metadata, '{{}}'::jsonb),
-            '{{document_ids}}',
+            '{{{list_key}}}',
             CASE
-                WHEN COALESCE(result_metadata->'document_ids', '[]'::jsonb) @> $1::jsonb
-                    THEN result_metadata->'document_ids'
-                ELSE COALESCE(result_metadata->'document_ids', '[]'::jsonb) || $1::jsonb
+                WHEN COALESCE(result_metadata->'{list_key}', '[]'::jsonb) @> $1::jsonb
+                    THEN result_metadata->'{list_key}'
+                ELSE COALESCE(result_metadata->'{list_key}', '[]'::jsonb) || $1::jsonb
             END,
             true
         ),
@@ -179,6 +219,73 @@ async def _persist_operation_document_id(conn: Any, table: str, operation_id: st
         json.dumps([document_id]),
         operation_uuid,
     )
+
+
+async def _persist_append_applied(conn: Any, operation_ids: Sequence[str], document_id: str) -> None:
+    """Record that the document's stored body now holds the text these appends added.
+
+    Must run in the transaction that writes the body: the mark is what stops an append that runs
+    again (the worker died, a later batch failed) from adding its text to a body that has it.
+    That transaction holds the document's lock, so the operation rows stay locked until it commits
+    too; the order is always document first, then operation ids sorted, so it cannot deadlock.
+
+    Postgres-held documents only. A store that owns its documents writes the body outside any SQL
+    transaction, so its mark rides the store's own record write instead
+    (``DOC_META_APPLIED_APPENDS``, set in ``retain_batch``).
+    """
+    for operation_id in sorted(operation_ids):
+        await _persist_operation_document_id(
+            conn, fq_table("async_operations"), operation_id, document_id, list_key="appended_document_ids"
+        )
+
+
+async def applied_append_operations(pool: Any, operation_ids: Iterable[str], document_id: str) -> set[str]:
+    """Which of these queued appends already wrote their text into the document's stored body."""
+    ids = [uuid.UUID(operation_id) for operation_id in set(operation_ids)]
+    if not ids:
+        return set()
+    async with acquire_with_retry(pool) as conn:
+        rows = await conn.fetch(
+            f"SELECT operation_id, result_metadata FROM {fq_table('async_operations')} WHERE operation_id = ANY($1)",
+            ids,
+        )
+        applied: set[str] = set()
+        for row in rows:
+            metadata = conn.parse_json(row["result_metadata"]) or {}
+            # `facts_committed_document_ids` is stamped once all batches are in, so it says the same
+            # for an operation that ran before `appended_document_ids` existed.
+            if document_id in [
+                *(metadata.get("appended_document_ids") or []),
+                *(metadata.get("facts_committed_document_ids") or []),
+            ]:
+                applied.add(str(row["operation_id"]))
+    return applied
+
+
+async def finished_operations(pool: Any, operation_ids: Iterable[str]) -> set[str]:
+    """Which of these operations can never run again: completed, or no longer recorded at all.
+
+    What keeps a store-owned record's append marks bounded. A store writes the record's metadata
+    whole on every write, so each append carries the earlier marks forward, and drops the ones whose
+    operation cannot be re-run and so no longer needs one.
+    """
+    ids: list[uuid.UUID] = []
+    unparseable: set[str] = set()
+    for operation_id in set(operation_ids):
+        try:
+            ids.append(uuid.UUID(operation_id))
+        except ValueError:
+            # No operation can carry it, so nothing will re-run under it: drop it, don't fail.
+            unparseable.add(operation_id)
+    if not ids:
+        return unparseable
+    async with acquire_with_retry(pool) as conn:
+        rows = await conn.fetch(
+            f"SELECT operation_id, status FROM {fq_table('async_operations')} WHERE operation_id = ANY($1)",
+            ids,
+        )
+    still_runnable = {str(row["operation_id"]) for row in rows if row["status"] != "completed"}
+    return ({str(operation_id) for operation_id in ids} - still_runnable) | unparseable
 
 
 def utcnow():
@@ -519,6 +626,7 @@ from . import timing as _timing
 from .embedding_coalescer import CoalescingEmbedder
 from .entity_labels import label_tag_keys
 from .memory_budget import PRODUCER_WAITING, RetainMemoryBudget, estimate_chunk_bytes
+from .scan import reads_whole_document
 from .types import (
     CausalRelation,
     ChunkMetadata,
@@ -653,7 +761,9 @@ async def _record_retain_event(
 # and only the resulting facts are wrong. Inverting it makes the safe case the
 # default — a new retain field round-trips unless someone deliberately excludes it,
 # and the single source of truth becomes what api_retain puts on the content dict.
-_RETAIN_PARAMS_NOT_REPLAYED = frozenset({"content", "document_id", "update_mode", "tags", "force_reextract"})
+_RETAIN_PARAMS_NOT_REPLAYED = frozenset(
+    {"content", "document_id", "update_mode", "tags", "force_reextract", "append_operation_id"}
+)
 
 
 def _relabel_observation_scopes(retain_params: dict[str, Any], config: "HindsightConfig") -> list | str | None:
@@ -1991,12 +2101,19 @@ async def retain_batch(
     # stored chunks as they are and re-cuts only the last one with the new text (#7212).
     append_split: _AppendSplit | None = None
     is_append = update_mode == "append" and bool(effective_doc_id) and is_first_batch
+    # The queued operations whose text this call adds, stamped in the transaction that writes the body.
+    append_operation_ids: list[str] = []
+    # An append that only finishes what an earlier run of it wrote: it adds no text.
+    append_resumes = False
 
     if is_append:
+        item_operation_ids = [item.pop("append_operation_id", None) for item in contents_dicts]
+        append_operation_ids = [op_id for op_id in item_operation_ids if op_id]
         # The base text comes from whichever store HOLDS it: the SQL `documents` row, or the
         # record of a store that owns the document store (whose SQL row, when there was one,
         # kept `original_text` NULL — reading it there silently turned the append into a replace).
         from ..memories import get_memories
+        from ..memories.base import RETAIN_PARAM_APPLIED_APPENDS
 
         async with acquire_with_retry(pool) as conn:
             base = await get_memories().read_document_base(
@@ -2010,6 +2127,18 @@ async def retain_batch(
         # `sync_document_attachments` instead, so this stays empty there.)
         prior_filenames: dict[str, str] = base.attachment_filenames if base else {}
         first = contents_dicts[0]
+        # A store-owned record carries the marks of the appends its body holds; they came with the
+        # body in the one read above, so they describe exactly that body.
+        record_marks = set(base.applied_append_operation_ids) if base else set()
+        if existing_text and append_operation_ids:
+            # Read after the body: text marked as applied is in the body just read, so it must not
+            # be added again (#7444, #7522).
+            applied = await applied_append_operations(pool, append_operation_ids, effective_doc_id)
+            applied |= record_marks.intersection(append_operation_ids)
+            contents_dicts = [
+                item for item, op_id in zip(contents_dicts, item_operation_ids, strict=True) if op_id not in applied
+            ]
+            append_resumes = not contents_dicts
         if existing_text:
             # Prepend existing text as a new content item at the beginning.
             #
@@ -2059,10 +2188,30 @@ async def retain_batch(
                 contents_dicts = [merged_item]
                 if existing_text and full_document_body is None:
                     append_split = _AppendSplit(stored_body=existing_text, tail=join_document_parts(_parts[1:]))
-            if existing_text or _merged_text is not None:
-                # Rebuild contents list to match
-                contents = _build_contents(contents_dicts, document_tags, bank_timezone(config))
-        if existing_text:
+        elif append_resumes and existing_text and full_document_body is None:
+            append_split = _AppendSplit(stored_body=existing_text, tail="")
+        if get_memories().store_owned_for(bank_id) and contents_dicts and (append_operation_ids or record_marks):
+            # The store writes the body outside any SQL transaction, so the mark goes in the record
+            # write that adds the text (#7522). On the first item, because `retain_params` is built
+            # from it and every store-owned write builds its record metadata from `retain_params`
+            # (`document_record_metadata`). The write replaces the record's metadata, so the marks of
+            # appends that may still run again are carried forward; a session store commits a
+            # document's record once, from its first part, so a later sub-batch cannot drop them.
+            # Not covered: a store with no session splits an oversized append, and each later slice
+            # rewrites the record without the marks.
+            carried = record_marks - await finished_operations(pool, record_marks)
+            contents_dicts[0] = cast(
+                RetainContentDict,
+                {**contents_dicts[0], RETAIN_PARAM_APPLIED_APPENDS: sorted(carried | set(append_operation_ids))},
+            )
+        if existing_text or len(contents_dicts) != len(contents):
+            # Rebuild contents list to match
+            contents = _build_contents(contents_dicts, document_tags, bank_timezone(config))
+        if append_resumes:
+            log_buffer.append(
+                f"[append] Document {effective_doc_id} already holds this append's text — finishing the earlier run"
+            )
+        elif existing_text:
             log_buffer.append(
                 f"[append] Prepended {len(existing_text):,} chars from existing document {effective_doc_id}"
             )
@@ -2182,6 +2331,7 @@ async def retain_batch(
                 document_body_hash=document_body_hash,
                 append_base_hash=append_base_hash,
                 append_split=append_split,
+                append_operation_ids=append_operation_ids,
                 attachment_loader=attachment_loader,
                 fact_filter=fact_filter,
                 vlm_config=vlm_config,
@@ -2203,21 +2353,25 @@ async def retain_batch(
     # handed the wrong config (StaticConfigProxy raises ConfigFieldAccessError,
     # an AttributeError subclass, for bank-configurable fields) — which re-chunks
     # at different boundaries and makes every stored chunk look changed. Fail loud.
-    chunk_size = config.retain_chunk_size
-    structured_chunk_size = config.retain_structured_chunk_size
+    # The chunk sizes are read per content (below): scan chunking keeps a conversation whole.
     # Same reasoning for the image cap: it moves chunk boundaries in exactly the
     # same way, so it must come from this resolved config too.
     max_attachments_per_chunk = config.retain_max_attachments_per_chunk
     all_pre_chunks: list[str] = []
     chunk_to_content: list[int] = []  # maps chunk index -> index into contents
     for content_idx, content in enumerate(contents):
+        # The sizes are read first, so a wrong config object fails on the fields it always needs; scan chunking
+        # keeps a conversation whole (decided once per content: telling a conversation apart parses it).
+        size, structured_size = config.retain_chunk_size, config.retain_structured_chunk_size
+        if reads_whole_document(config, content.content):
+            size = structured_size = _WHOLE_DOCUMENT_CHARS
         # Streamed, not materialised per content: `iter_chunks` yields each chunk as it is
         # cut, so the peak here is one chunk rather than the intermediate splits an eager
         # chunker builds for the whole body (a 45 MB one cost ~130 MB live before #3756).
         for chunk in fact_extraction.iter_chunks(
             content.content,
-            chunk_size,
-            structured_chunk_size=structured_chunk_size,
+            size,
+            structured_chunk_size=structured_size,
             max_attachments_per_chunk=max_attachments_per_chunk,
         ):
             all_pre_chunks.append(chunk)
@@ -2270,6 +2424,8 @@ async def retain_batch(
             document_prefetch=document_prefetch,
             progress_callback=progress_callback,
             append_base_hash=append_base_hash,
+            append_operation_ids=append_operation_ids,
+            append_adds_text=is_append and not append_resumes,
             force_reextract=force_reextract,
             attachment_loader=attachment_loader,
             fact_filter=fact_filter,
@@ -2747,6 +2903,8 @@ async def _streaming_retain_batch(
     document_prefetch: "dict[str, dict] | asyncio.Task | None" = None,
     progress_callback: "Callable[..., Awaitable[None]] | None" = None,
     append_base_hash: str | None = None,
+    append_operation_ids: Sequence[str] = (),
+    append_adds_text: bool = False,
     force_reextract: bool = False,
     attachment_loader: "RetainAttachmentLoader | None" = None,
     fact_filter: "RetainFactFilter | None" = None,
@@ -2833,14 +2991,26 @@ async def _streaming_retain_batch(
     # preserves every existing unit and skips every matching chunk, which is exactly the
     # silent no-op #3899 reports. Skipping the probe also skips its two queries.
     # `conn` is the pool: only Postgres acquires a connection for the probe.
+    #
+    # Once this same operation has committed the document's first sub-batch, though, that batch
+    # already deleted the old facts, so a later sub-batch that runs again after a worker restart
+    # resumes from the chunks it committed itself (#7291) instead of extracting them twice. It
+    # reads only its own positions: in a run that was never interrupted those are still empty, so
+    # a chunk whose text repeats one an earlier sub-batch just wrote is extracted as before.
     try:
-        if not force_reextract:
+        resumed_reextract = force_reextract and await _operation_committed_document(
+            pool, operation_id, effective_doc_id
+        )
+        if not force_reextract or resumed_reextract:
             existing_chunk_hashes = await _get_memories_recov().recovery_chunk_hashes(
                 backend=pool,
                 fq_table=fq_table,
                 bank_id=bank_id,
                 document_id=effective_doc_id,
                 content_hash=new_content_hash,
+                chunk_indices=(
+                    list(range(chunk_index_offset, chunk_index_offset + total_chunks)) if resumed_reextract else None
+                ),
             )
             if existing_chunk_hashes:
                 is_recovery = True
@@ -3409,6 +3579,7 @@ async def _streaming_retain_batch(
                                 attachment_filenames=_attachment_filenames_for(contents),
                             )
                         doc_tracking_done[0] = True
+                        await _persist_append_applied(conn, append_operation_ids, effective_doc_id)
                         # Memory: combined_content has been persisted; release
                         # it now so the rest of the consumer loop doesn't pin
                         # a multi-MB string. Nothing reads it after tracking.
@@ -3628,6 +3799,7 @@ async def _streaming_retain_batch(
                             )
                             log_buffer.append(f"[streaming] Document {effective_doc_id} tracked (full content)")
                             document_cleared = True
+                        await _persist_append_applied(conn, append_operation_ids, effective_doc_id)
                     else:
                         # --- Later batches: verify we still own the document ---
                         # If another request took over (cascade-deleted our doc and
@@ -3804,38 +3976,17 @@ async def _streaming_retain_batch(
     # continues a document another sub-batch already started, so it must always do
     # its work — crash-safety for those chunks still comes from the per-chunk hash
     # recovery (existing_chunk_hashes) below.
+    #
+    # Nor may an append that brings new text: a later append can be folded into an operation that
+    # runs again, and that operation's checkpoint says nothing about it.
     facts_already_committed = False
-    if operation_id and chunk_index_offset == 0:
+    if operation_id and chunk_index_offset == 0 and not append_adds_text:
         try:
-            async with acquire_with_retry(pool) as conn:
-                row = await conn.fetchrow(
-                    f"SELECT result_metadata FROM {fq_table('async_operations')} WHERE operation_id = $1",
-                    uuid.UUID(operation_id),
-                )
-                if row and row["result_metadata"]:
-                    meta = (
-                        row["result_metadata"]
-                        if isinstance(row["result_metadata"], dict)
-                        else json.loads(row["result_metadata"])
-                    )
-                    committed_doc_ids = meta.get("facts_committed_document_ids") or []
-                    document_ids = meta.get("document_ids") or []
-                    # Legacy path: operations created before per-document checkpoint
-                    # tracking only wrote facts_committed=true without document IDs.
-                    # Treat those as committed only for single-doc operations.
-                    legacy_single_doc_checkpoint = (
-                        meta.get("facts_committed")
-                        and not committed_doc_ids
-                        and (len(document_ids) <= 1 or document_ids == [effective_doc_id])
-                    )
-                    if effective_doc_id in committed_doc_ids or legacy_single_doc_checkpoint:
-                        facts_already_committed = True
-                        log_buffer.append(
-                            f"[streaming] Recovery: facts already committed ({meta.get('unit_ids_count', '?')} units), "
-                            f"skipping to final ANN pass"
-                        )
+            facts_already_committed = await _operation_committed_document(pool, operation_id, effective_doc_id)
         except Exception:
             logger.warning("Failed to check operation recovery state", exc_info=True)
+        if facts_already_committed:
+            log_buffer.append("[streaming] Recovery: facts already committed, skipping to final ANN pass")
 
     if not facts_already_committed:
         # Run producer and consumer concurrently.
@@ -3918,6 +4069,7 @@ async def _streaming_retain_batch(
                                 attachment_filenames=_attachment_filenames_for(contents),
                             )
                         doc_tracking_done[0] = True
+                        await _persist_append_applied(conn, append_operation_ids, effective_doc_id)
                         # Memory: combined_content has been persisted and won't be
                         # read again — release the per-document text now.
                         combined_content = ""
@@ -4121,6 +4273,7 @@ async def _try_delta_retain(
     document_body_hash: str | None = None,
     append_base_hash: str | None = None,
     append_split: "_AppendSplit | None" = None,
+    append_operation_ids: Sequence[str] = (),
     attachment_loader: "RetainAttachmentLoader | None" = None,
     fact_filter: "RetainFactFilter | None" = None,
     vlm_config: "LLMConfig | None" = None,
@@ -4661,6 +4814,7 @@ async def _try_delta_retain(
                             store_document_text=config.store_document_text,
                             attachment_filenames=_attachment_filenames_for(contents),
                         )
+                        await _persist_append_applied(conn, append_operation_ids, effective_doc_id)
                         # Re-store the document's bodies in the store's document store with the
                         # FULL new chunk set — put_document dedups by content hash, so unchanged chunks and
                         # text re-upload nothing; only what the delta changed moves. A no-op for Postgres.
@@ -5133,6 +5287,11 @@ async def _frozen_append_chunks(
         return None
     if not _chunk_ends_body(append.stored_body, texts[last], texts.get(last - 1)):
         return None
+    if not append.tail:
+        # The append's text is stored and extracted already: nothing to re-cut.
+        return _FrozenAppend(
+            hashes={c.chunk_index: c.content_hash or "" for c in existing_chunks}, texts=texts, old_text_indices=[]
+        )
 
     recut = list(
         _chunk_contents_for_delta(
@@ -5182,13 +5341,14 @@ def _chunk_contents_for_delta(contents: list[RetainContent], config) -> dict[int
     result = {}
     global_chunk_idx = 0
     # Same resolved-config invariant as the streaming path — see the note there.
-    chunk_size = config.retain_chunk_size
-    structured_chunk_size = config.retain_structured_chunk_size
     for content in contents:
+        size, structured_size = config.retain_chunk_size, config.retain_structured_chunk_size
+        if reads_whole_document(config, content.content):  # scan keeps a conversation whole (see above)
+            size = structured_size = _WHOLE_DOCUMENT_CHARS
         chunks = fact_extraction.chunk_text(
             content.content,
-            chunk_size,
-            structured_chunk_size=structured_chunk_size,
+            size,
+            structured_chunk_size=structured_size,
             max_attachments_per_chunk=config.retain_max_attachments_per_chunk,
         )
         for chunk_text in chunks:

@@ -172,7 +172,11 @@ class RemoveBlockOp(_OpBase):
 
 
 class AddSectionOp(_OpBase):
-    """Add a new section with its blocks, after after_section_id (an existing section's id) or at the end when null."""
+    """Add a new section with its blocks, after after_section_id or at the end when null.
+
+    after_section_id is a section's id, or the heading of a section added earlier in this
+    reply. Sections sent with the same after_section_id keep the order they were sent in.
+    """
 
     # ``new_id``, when omitted, is the heading slugified and disambiguated
     # against the ids already in use.
@@ -360,7 +364,11 @@ def _operations_of(payload: dict[str, Any]) -> Any:
             f"the reply has top-level key(s) {stray} beside operations; every operation "
             "must be one more object inside the operations array, never keys next to it"
         )
-    return payload.get("operations", [])
+    # A reply with no ``operations`` at all is no answer, not a no-op: taking it as
+    # ``[]`` would let the refresh advance its watermark past facts nobody read (#7453).
+    if "operations" not in payload:
+        raise ValueError("delta payload must be an object with an operations array")
+    return payload["operations"]
 
 
 def parse_delta_operation_list(raw: Any) -> DeltaOperationList:
@@ -381,7 +389,9 @@ def parse_delta_operation_list(raw: Any) -> DeltaOperationList:
 
     text = (raw or "").strip()
     if not text:
-        return DeltaOperationList()
+        # A blank reply decided nothing. Only an explicit ``{"operations": []}`` is a
+        # no-op; refusing this sends it to the fallback model and the re-ask (#7453).
+        raise ValueError("the reply is empty; send an object with an operations array")
 
     candidates: list[str] = [text]
     extracted = _extract_balanced_json_object(text)
@@ -833,7 +843,14 @@ def apply_operations(
                 if idx is None:
                     skip(op, f"unknown after_section_id: {op.after_section_id}")
                     continue
-                new_doc.sections.insert(idx + 1, new_section)
+                # Step past the sections this batch already put after the anchor, so new
+                # sections sharing an anchor keep the order they were sent in. Inserting
+                # right after the anchor reversed them, and models guessed both ways (#7303).
+                added_here = set(added_section_ids.values())
+                idx += 1
+                while idx < len(new_doc.sections) and new_doc.sections[idx].id in added_here:
+                    idx += 1
+                new_doc.sections.insert(idx, new_section)
             entry = _op_summary(op)
             entry["assigned_id"] = section_id
             applied.append(entry)
