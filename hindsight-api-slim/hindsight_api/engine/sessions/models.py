@@ -298,6 +298,16 @@ class TraceStep(BaseModel):
     kind: str = Field(description="search, or the model call's scope (e.g. round_query, final).")
     ms: int
     detail: str = Field(default="", description="For a search: its query and how many memories it found.")
+    input_tokens: int | None = Field(
+        default=None,
+        description="For an LLM call: the input tokens it billed. Null for a search, a decision-model call or "
+        "a failed turn: their usage is on the check's llm_requests rows (trace_id).",
+    )
+    output_tokens: int | None = Field(
+        default=None,
+        description="For an LLM call: the output tokens it billed. Null for a search, a decision-model call or "
+        "a failed turn.",
+    )
 
 
 class TraceMemory(BaseModel):
@@ -315,6 +325,12 @@ class ThoughtTrace(BaseModel):
     answer: str = Field(description="What reflect wrote, before the thought went out.")
     quote_score: float | None = Field(default=None, description="How well the source sentence matches the thought.")
     reflect_ms: int
+    trace_id: str | None = Field(
+        default=None,
+        description="The check's run: GET .../llm-requests?trace_id=<this> lists every model call it made "
+        "(prompt, reply, tokens, duration), when the server records them (HINDSIGHT_API_LLM_TRACE_ENABLED). "
+        "Kept for a check that failed or timed out too; null on traces written before it was kept.",
+    )
 
 
 class ThoughtLog(BaseModel):
@@ -450,6 +466,28 @@ class SessionSearchHit(BaseModel):
     at: datetime
     snippet: str = Field(description="The words around the match.")
     score: float = Field(description="Higher is better; comparable within one search only.")
+
+
+class TurnCount(BaseModel):
+    at: datetime = Field(description="The bucket's start (UTC).")
+    count: int = Field(description="Turns said in the bucket.")
+
+
+class ThoughtCount(BaseModel):
+    at: datetime = Field(description="The bucket's start (UTC).")
+    verdict: Verdict | None = Field(description="What the agent said of these thoughts; null until it answers.")
+    count: int = Field(description="Thoughts written in the bucket with this verdict.")
+
+
+class SessionActivity(BaseModel):
+    """When things happened, counted per time bucket, for a chart of the bank's (or one session's) days.
+    Only buckets with something in them are listed, so the size follows the activity, not the range."""
+
+    bucket_minutes: int = Field(description="Each bucket's length.")
+    turns: list[TurnCount] = Field(
+        description="Turns per bucket (only the asked role's, by default the user's prompts), oldest first."
+    )
+    thoughts: list[ThoughtCount] = Field(description="Thoughts per bucket and verdict, oldest first.")
 
 
 class SessionSearchResponse(BaseModel):

@@ -8,7 +8,9 @@ the session's document, where extraction finds it like any retained document. (T
 saves every turn: ``HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS=1``.) The session keeps its turns too:
 they read back by ``seq``, typed by role, and a search of the bank's sessions finds them by their words.
 Two flag stories follow: a session that drops its turns once saved, and one that has thoughts
-but no document. The last story replays an old conversation: its memories keep the conversation's date.
+but no document. Another replays an old conversation: its memories keep the conversation's date.
+The last story runs one request as two sessions: nothing carries over, and each check links to its model calls.
+The first story also reads the session back as the days chart does: prompts and thoughts per time bucket.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import time
 import uuid
 
 import pytest
+from hindsight_client_api.api.llm_traces_api import LLMTracesApi
 from hindsight_client_api.exceptions import NotFoundException
 from hindsight_client_api.models import (
     FileChange,
@@ -134,6 +137,18 @@ async def test_a_watched_session_hears_the_decision_once_and_its_turn_is_saved(c
     assert logged.feedback.verdict == "used" and logged.feedback.reason == "I read K as binary."
     # The files the work changed, by name and size only.
     assert [(f.path, f.added, f.removed) for f in s.files] == [("pkg/quantity.py", 3, 1)]
+
+    # The days chart reads the same story back in one call, counted per time bucket: the one prompt
+    # (its retry stored once), and the thought by what the agent said of it.
+    activity = await client.sessions.get_session_activity(decided_bank)
+    assert activity.bucket_minutes == 5
+    assert sum(b.count for b in activity.turns) == 1
+    assert [(b.verdict, b.count) for b in activity.thoughts] == [("used", 1)]
+    # One session by the minute, every turn: the prompt and the agent's reply.
+    one = await client.sessions.get_session_activity(decided_bank, session_id=session, role="any", bucket_minutes=1)
+    assert one.bucket_minutes == 1 and sum(b.count for b in one.turns) == 2
+    with pytest.raises(NotFoundException):
+        await client.sessions.get_session_activity(decided_bank, session_id="no-such-session")
 
     # The turns read back in order, typed by who said them, the agent's reply as it was sent.
     turns = await client.sessions.list_session_turns(decided_bank, session)
@@ -293,3 +308,81 @@ async def test_a_clients_thought_query_is_asked_at_every_check(client, llm, deci
     assert note.text == NOTE
     assert note.trace is not None and note.trace.question.endswith(f"\n\nAlso: {extra}")
     assert any(extra in call.all_text for call in llm.calls), "reflect was asked the client's addition"
+
+
+async def test_sessions_are_independent_and_each_check_links_to_its_model_calls(client, llm, decided_bank, settled):
+    """A scheduled job runs as a new session each time, with the same request. What one run set aside
+    never mutes the next: nothing carries over between sessions. And a thought's trace names the
+    check's run, so the model calls that wrote it read back from the bank's LLM request log."""
+    reflect_loop(llm, answer=NOTE, query="parse_quantity")
+
+    async def run(session: str) -> SessionDetail:
+        await client.sessions.append_session(
+            decided_bank,
+            session,
+            SessionAppendRequest(
+                session=SessionOptions(thoughts=True, document=False),
+                messages=[SessionMessage.from_dict({"id": "1", "role": "user", "content": REQUEST})],
+            ),
+        )
+        return await _session_once(client, decided_bank, session, lambda s: s.thoughts, "note")
+
+    first = f"run1-{uuid.uuid4().hex[:8]}"
+    (aside,) = (await run(first)).thoughts
+    await client.sessions.append_session(
+        decided_bank,
+        first,
+        SessionAppendRequest(
+            messages=[
+                SessionMessage.from_dict(
+                    {
+                        "id": "2",
+                        "role": "assistant",
+                        "content": f"> 🧠 Hindsight thought #{aside.number} — K is binary; no change: other task.",
+                    }
+                )
+            ],
+            turn_end=True,
+        ),
+    )
+    s = await client.sessions.get_session(decided_bank, first)
+    assert s.verdicts == {"all_clear": 1}
+
+    (again,) = (await run(f"run2-{uuid.uuid4().hex[:8]}")).thoughts
+    assert again.text == NOTE and again.number != aside.number
+    assert NOTE not in again.trace.context, "the check is not told another session's set-aside thoughts"
+
+    # The check's model calls, all under its trace id: with no decision model, a turn names each
+    # search (observations, then the raw facts) and the closing call answers. Three LLM calls, never
+    # more; each search's embedding and rerank join the same run.
+    traces = LLMTracesApi(client._api_client)
+    trace_id = again.trace.trace_id
+    assert trace_id and trace_id != aside.trace.trace_id
+    for _ in range(50):
+        rows = (await traces.list_llm_requests(decided_bank, trace_id=trace_id, limit=500)).items
+        if len(rows) >= 7:
+            break
+        await asyncio.sleep(0.1)
+    assert sorted((r.scope, r.operation) for r in rows) == [
+        ("embedding_query", "reflect"),
+        ("embedding_query", "reflect"),
+        ("reflect", "reflect"),
+        ("reflect_tool_call", "reflect"),
+        ("reflect_tool_call", "reflect"),
+        ("rerank", "reflect"),
+        ("rerank", "reflect"),
+    ]
+    # Each model step of the trace carries the tokens its row billed, in the order the calls ran.
+    billed = [
+        (r.input_tokens, r.output_tokens)
+        for r in sorted(rows, key=lambda r: r.started_at)
+        if r.scope in ("reflect_tool_call", "reflect")
+    ]
+    assert [st.kind for st in again.trace.steps] == [
+        "agent_1",
+        "search_observations",
+        "agent_2",
+        "recall",
+        "closing_done",
+    ]
+    assert [(st.input_tokens, st.output_tokens) for st in again.trace.steps if st.input_tokens is not None] == billed
