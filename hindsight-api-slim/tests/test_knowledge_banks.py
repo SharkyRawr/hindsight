@@ -390,6 +390,25 @@ def test_unreadable_media_is_a_media_error():
         list(media.split_media(b"not a video", "video", window_seconds=30, overlap_seconds=5, max_seconds=60))
 
 
+def test_without_pyav_every_media_step_says_so(monkeypatch):
+    # The slim image has no PyAV. The length check used to import it first and fail with a raw
+    # ModuleNotFoundError, which the worker retried; a MediaError fails the file once, and says why.
+    clip = _tone(1, video=False)
+    monkeypatch.setitem(sys.modules, "av", None)
+    calls = {
+        "probe": lambda: media.probe(clip),
+        "split_media": lambda: list(
+            media.split_media(clip, "audio", window_seconds=30, overlap_seconds=5, max_seconds=60)
+        ),
+        "decode_audio_pcm": lambda: media.decode_audio_pcm(clip),
+        "decode_video_frames": lambda: media.decode_video_frames(clip),
+        "split_image (HEIC fallback)": lambda: media.split_image(b"not an image Pillow reads"),
+    }
+    for call in calls.values():
+        with pytest.raises(media.MediaError, match="need PyAV"):
+            call()
+
+
 # --- HTTP ---------------------------------------------------------------------------------------
 
 
@@ -1044,8 +1063,11 @@ async def test_a_search_by_an_image_sends_the_picture_as_the_query_even_without_
     (query,) = judge.queries
     assert isinstance(query, dict) and query["text"] == "blue" and query["type"] == "image"
 
-    # A reranker that reads no images is sent the text, and an image alone is not reranked.
+    # A reranker that reads no images is sent the text, and an image alone is not reranked. The pages have
+    # no text then, so they are not shown: a second note gives the reranker two candidates to compare.
     judge.settings["kb_reranker_images"] = False
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "more", "text": "more notes"}]})
+    assert r.status_code == 200, r.text
     judge.queries.clear()
     await _search(api_client, kb, query="blue", query_image=b64)
     assert judge.queries == ["blue"]
@@ -1154,6 +1176,7 @@ async def test_a_picture_too_small_for_the_reranker_is_judged_by_its_text(api_cl
     hits = await _search(api_client, kb, query="blue icon")
     assert {h["document_id"] for h in hits} == {"icon", "faq"}
     assert judge.pictures == []
+    assert "" not in judge.texts  # the icon has no text either: it is not shown, it keeps its place
 
 
 async def test_a_reranker_without_images_judges_pages_by_their_text(api_client, kb, judge):
@@ -1167,6 +1190,24 @@ async def test_a_reranker_without_images_judges_pages_by_their_text(api_client, 
     assert r.status_code == 200, r.text  # not a 503 for the picture it cannot take
     assert judge.pictures == []
     assert "Emergency exits are on floor nine" in judge.texts
+
+
+async def test_hits_with_nothing_to_read_are_not_sent_to_the_reranker(api_client, kb, judge):
+    # A recording, and a picture with pictures not sent, have no text: scoring "" says nothing about them.
+    judge.settings["kb_reranker_images"] = False
+    await _upload(
+        api_client,
+        kb,
+        [("talk.m4a", _tone(6, video=False), "audio/mp4"), ("a.png", _png((0, 0, 255), size=(300, 300)), "image/png")],
+        [{"document_id": "talk"}, {"document_id": "a"}],
+    )
+    items = [{"document_id": "faq", "text": "ferry times"}, {"document_id": "notes", "text": "ferry tickets"}]
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": items})
+    assert r.status_code == 200, r.text
+
+    hits = await _search(api_client, kb, query="ferry")
+    assert {h["document_id"] for h in hits} == {"talk", "a", "faq", "notes"}
+    assert judge.requests == [2] and "" not in judge.texts
 
 
 async def test_the_rerank_fills_one_request_and_a_low_budget_holds_less(api_client, kb, judge, monkeypatch):
@@ -1567,6 +1608,53 @@ async def test_media_is_embedded_with_its_name_and_tags_in_one_input():
     named, bare = seen[0]["messages"][0]["content"], seen[1]["messages"][0]["content"]
     assert named[0] == {"type": "text", "text": "title: footstep_gravel_03 | tags: sfx, walk | text: "}
     assert named[1]["type"] == "audio_url" and [p["type"] for p in bare] == ["audio_url"]
+
+
+async def test_tags_the_server_keeps_out_of_embeddings_still_filter(api_client, kb, fake_embedder, monkeypatch):
+    # An integration's own bookkeeping tags (an id, a version) say nothing about the picture: they are
+    # stored and filter like any tag, but the embedder sees only the tags that describe the content.
+    from hindsight_api.config import clear_config_cache
+
+    monkeypatch.setenv("HINDSIGHT_API_KB_EMBED_EXCLUDE_TAGS", r"sync:[0-9a-f]+|sync-version:.*")
+    clear_config_cache()
+    try:
+        fake_embedder.calls.clear()
+        tags = ["kit:sports", "sync:9f3a", "sync-version:7", "sync:not-an-id"]
+        r = await _upload(
+            api_client, kb, [("ball.png", _png((200, 90, 20)), "image/png")], [{"document_id": "ball", "tags": tags}]
+        )
+        assert r.is_success, r.text
+        (image,) = [i for call in fake_embedder.calls for i in call if i.modality == "image"]
+        # Matched against the whole tag: "sync:not-an-id" is not an id, so it stays.
+        assert image.tags == ("kit:sports", "sync:not-an-id") and image.title == "ball"
+        detail = (await api_client.get(f"{KB}/{kb}/documents/ball")).json()
+        assert sorted(detail["tags"]) == sorted(tags)
+        hits = await _search(api_client, kb, query="ball", tags=["sync:9f3a"])
+        assert [h["document_id"] for h in hits] == ["ball"]
+    finally:
+        monkeypatch.delenv("HINDSIGHT_API_KB_EMBED_EXCLUDE_TAGS")
+        clear_config_cache()
+
+    fake_embedder.calls.clear()
+    r = await _upload(
+        api_client, kb, [("cup.png", _png((20, 90, 200)), "image/png")], [{"document_id": "cup", "tags": ["sync:9f3a"]}]
+    )
+    assert r.is_success, r.text
+    (image,) = [i for call in fake_embedder.calls for i in call if i.modality == "image"]
+    assert image.tags == ("sync:9f3a",)  # unset: every tag, as before
+
+
+def test_an_invalid_embed_exclude_pattern_is_refused_at_startup(monkeypatch):
+    from hindsight_api.config import clear_config_cache, get_config
+
+    monkeypatch.setenv("HINDSIGHT_API_KB_EMBED_EXCLUDE_TAGS", "sync:(")
+    clear_config_cache()
+    try:
+        with pytest.raises(ValueError, match="HINDSIGHT_API_KB_EMBED_EXCLUDE_TAGS is not a valid regular expression"):
+            get_config()
+    finally:
+        monkeypatch.delenv("HINDSIGHT_API_KB_EMBED_EXCLUDE_TAGS")
+        clear_config_cache()
 
 
 async def test_remote_embedder_retries_a_dropped_connection():

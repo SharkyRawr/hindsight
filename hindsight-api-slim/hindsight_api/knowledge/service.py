@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import functools
 import hashlib
 import io
 import itertools
@@ -229,7 +230,7 @@ RERANK_DOCUMENT_WEIGHT = 2.0
 def reranked_order(head: list[int], scores: dict[int, float], documents: list[str]) -> list[int]:
     """``head`` (candidates in search order) reordered by the reranker's ``scores`` fused with the search's
     order of their documents (``documents[n]``: candidate n's document). Only scored candidates move, among
-    their own positions: one the reranker was not shown (a video) stays where it was.
+    their own positions: one the reranker was not shown (a video, a recording) stays where it was.
 
     Search and reranker are right about different things. The search finds which document a question is
     about (it embeds each passage under its document's title); a reranker judges each passage alone and
@@ -669,6 +670,8 @@ class _InFlight:
     #: whether the store skipped it as replaced meanwhile.
     staged: int = 0
     replaced: bool = False
+    #: Its extension asked not to keep the upload once the passages are in (``IngestOutput.keep_original``).
+    drop_original: bool = False
 
 
 @dataclass
@@ -1297,6 +1300,28 @@ class KnowledgeService:
         await self._delete_keys([k for d in rows if (k := previous.get(d.document_id)) and k != d.storage_key])
         return saved
 
+    async def _count_passages(self, bank_id: str, expected: dict[str, int]) -> dict[str, int]:
+        """How many of each document's first ``expected`` passages can be read back. Read, not taken from
+        ``passage_count``: a store may record there what the commit announced. A window at a time, as a
+        document staged in pieces is too big to hold whole."""
+        window = 256
+        found = dict.fromkeys(expected, 0)
+        batch: list[tuple[str, int, int]] = []
+        size = 0
+        for document_id, count in expected.items():
+            for first in range(0, count, window):
+                last = min(first + window, count) - 1
+                if batch and size + last - first + 1 > window:
+                    for key, passages in (await self.store.passage_ranges(bank_id, batch)).items():
+                        found[key[0]] += len(passages)
+                    batch, size = [], 0
+                batch.append((document_id, first, last))
+                size += last - first + 1
+        if batch:
+            for key, passages in (await self.store.passage_ranges(bank_id, batch)).items():
+                found[key[0]] += len(passages)
+        return found
+
     async def _delete_keys(self, keys: list[str]) -> None:
         if not keys:
             return
@@ -1404,7 +1429,7 @@ class KnowledgeService:
                     data=draft.data,
                     mime=draft.mime,
                     title=title,
-                    tags=tuple(document.tags) if draft.modality != "text" else (),
+                    tags=_embedded_tags(document.tags) if draft.modality != "text" else (),
                     image_tokens=image_tokens if draft.modality == "image" else None,
                 ),
             )
@@ -1576,6 +1601,43 @@ class KnowledgeService:
             if was_split:
                 derived = await self.store.derived_documents(bank_id, was_split)
                 await self._delete_trees(bank_id, [c for children in derived.values() for c in children])
+            await drop_originals([d for d in kept if d.drop_original])
+
+        async def drop_originals(docs_: list[_InFlight]) -> None:
+            """The extension asked not to keep the upload (``IngestOutput.keep_original``): now that its
+            passages are in, the document forgets its file and the file goes. Only while the document still
+            holds this version's file, as every status update, and only when every passage is there: two
+            copies of one task running at once can leave a short document (see ``set_statuses``), and its
+            original is then the only whole copy. A failure here is logged, and at worst leaves a file
+            stored: the passages are committed and the document is ready either way."""
+            if not docs_:
+                return
+            try:
+                present = await self._count_passages(
+                    bank_id, {d.work.document_id: d.staged + len(d.passages) for d in docs_}
+                )
+                whole = []
+                for d in docs_:
+                    if present[d.work.document_id] == d.staged + len(d.passages):
+                        whole.append(d)
+                    else:
+                        logger.warning(
+                            f"Knowledge ingest {bank_id}/{d.work.document_id}: original kept, passages are missing"
+                        )
+                if not whole:
+                    return
+                dropped = set(
+                    await self.store.set_statuses(
+                        bank_id,
+                        [
+                            StatusUpdate(d.work.document_id, "ready", None, d.work.storage_key, drop_file=True)
+                            for d in whole
+                        ],
+                    )
+                )
+                await self._delete_keys([d.work.storage_key for d in whole if d.work.document_id in dropped])
+            except Exception:
+                logger.warning(f"Knowledge ingest {bank_id}: could not drop originals", exc_info=True)
 
         async def commit_when_embedded(group: list[_InFlight]) -> None:
             await asyncio.gather(*{id(t): t for d in group for t in d.rounds}.values())
@@ -1809,6 +1871,7 @@ class KnowledgeService:
             await self._write_derived(bank_id, document, w.storage_key, made.files, w.strategy, caller, depth, settings)
             return None
         # A strategy that returned passages has done the splitting already.
+        doc.drop_original = not made.keep_original
         emitted = _drafts_of(made.passages or [])
         for d in emitted:
             self._check_passage_modality(d.modality, settings)
@@ -2309,9 +2372,9 @@ class KnowledgeService:
         order. With ``kb_reranker_images``, an image or PDF page hit is shown by its picture
         (``media.judge_picture``) and its text, and, with ``kb_reranker_query_images``, a search by an image
         is reranked with that picture as its query, with or without text. A video hit is not shown: it keeps
-        its search place. A search is reranked when it has text or a picture the reranker takes: the reranker
-        scores the hits against it. A search by a video (alone or with text) is reranked by its text, never by
-        the clip."""
+        its search place, and so does a hit with nothing to read (a recording, a picture not sent with no
+        text). A search is reranked when it has text or a picture the reranker takes: the reranker scores the
+        hits against it. A search by a video (alone or with text) is reranked by its text, never by the clip."""
         hits = found.hits
         reranker = self.reranker
         text = (request.query or "").strip()
@@ -2343,9 +2406,7 @@ class KnowledgeService:
                 groups.append([i])
         # Videos are left out: judged by four still frames (rerankers take images, not video), a clip
         # ranked worse than search alone (MSR-VTT nDCG@10 65.85 -> 61.54). Until a reranker reads video.
-        shown = [n for n, group in enumerate(groups) if pool[group[0]].passage.modality != "video"]
-        if len(shown) < 2:
-            return None
+        candidates = [n for n, group in enumerate(groups) if pool[group[0]].passage.modality != "video"]
         encoding = config.kb_reranker_tokenizer
 
         def capped(text: str) -> str:
@@ -2359,13 +2420,21 @@ class KnowledgeService:
         # Alone, a clause every contract of a kind has ("the Recipient shall return or destroy ...") cannot be
         # told from the same clause in another one: on LegalBench-RAG's NDAs the reranker put other NDAs'
         # clauses over the asked one's (recall@5 26.3) while search alone had it first.
-        shown_text = [capped(_titled(pool[groups[n][0]], texts[groups[n][0]])) for n in shown]
-        has_picture = [
+        candidate_text = [capped(_titled(pool[groups[n][0]], texts[groups[n][0]])) for n in candidates]
+        candidate_picture = [
             config.kb_reranker_images
             and pool[groups[n][0]].passage.modality == "image"
             and bool(pool[groups[n][0]].passage.media_key)
-            for n in shown
+            for n in candidates
         ]
+        # A candidate with nothing to read (a recording, a picture without text when pictures are not sent)
+        # is not shown, like a video: scoring "" says nothing about it, and it keeps its search place.
+        keep = [m for m in range(len(candidates)) if candidate_picture[m] or candidate_text[m].strip()]
+        shown = [candidates[m] for m in keep]
+        shown_text = [candidate_text[m] for m in keep]
+        has_picture = [candidate_picture[m] for m in keep]
+        if len(shown) < 2:
+            return None
         costs = [
             count_tokens(text, encoding) + _CANDIDATE_TOKENS + (JUDGE_PICTURE_TOKENS if picture else 0)
             for text, picture in zip(shown_text, has_picture, strict=True)
@@ -2377,11 +2446,16 @@ class KnowledgeService:
         query_cost = count_tokens(text, encoding) + _CANDIDATE_TOKENS + (JUDGE_PICTURE_TOKENS if query_picture else 0)
         seen = list(range(fitting(costs, window - query_cost)))
         pictures = await self._pictures([pool[groups[shown[m]][0]] if has_picture[m] else None for m in seen])
+        # A picture the reranker cannot take leaves the hit its text; with none, it is not shown either.
+        sent = [(m, p) for m, p in zip(seen, pictures, strict=True) if p is not None or shown_text[m].strip()]
+        if len(sent) < 2:
+            return None
+        seen = [m for m, _ in sent]
         documents: list[str | dict[str, str]] = [
             shown_text[m]
             if picture is None
             else {"type": "image", "b64": base64.b64encode(picture).decode(), "text": shown_text[m]}
-            for m, picture in zip(seen, pictures, strict=True)
+            for m, picture in sent
         ]
         policy = reranker_retry_policy()
         try:
@@ -2395,7 +2469,7 @@ class KnowledgeService:
             # Named for what failed: the routes report any other upstream error as the embedder's outage.
             raise KnowledgeBankError(f"knowledge reranker unavailable: {exc}", 503) from exc
         score_of = {shown[m]: score for m, score in zip(seen, scores, strict=True)}
-        # The head is every candidate up to the last one shown, videos among them in their places.
+        # The head is every candidate up to the last one shown, those not shown among them in their places.
         head = list(range(max(score_of) + 1))
         fused_documents = [fusion_document(pool[g[0]]) for g in groups]
         order = reranked_order(head, score_of, fused_documents) + list(range(len(head), len(groups)))
@@ -2758,6 +2832,21 @@ def _is_hash(token: str) -> bool:
     return bool(re.fullmatch(r"[0-9a-fA-F]{8,}", token)) and bool(
         re.search(r"\d[a-fA-F]+\d|[a-fA-F]\d+[a-fA-F]", token)
     )
+
+
+@functools.lru_cache(maxsize=8)
+def _compiled(pattern: str) -> re.Pattern[str]:
+    return re.compile(pattern)
+
+
+def _embedded_tags(tags: list[str]) -> tuple[str, ...]:
+    """The tags a media passage is embedded with: all of the document's, but those the server keeps
+    out of embeddings (``HINDSIGHT_API_KB_EMBED_EXCLUDE_TAGS``, matched against the whole tag)."""
+    pattern = get_config().kb_embed_exclude_tags
+    if not pattern:
+        return tuple(tags)
+    excluded = _compiled(pattern)
+    return tuple(t for t in tags if not excluded.fullmatch(t))
 
 
 def _title_hint(document: KnowledgeDocument) -> str | None:
